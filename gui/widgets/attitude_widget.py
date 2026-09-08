@@ -1,13 +1,13 @@
 """
-Attitude and Telemetry Control Widget
-Provides manual attitude manipulation (Heading, Pitch, Roll), GPS coordinates,
-and automated flight pattern profile generator.
+Attitude, Scenario & SatCom Constellation Configuration Widget
+Provides flight simulation scenario selection, SatCom constellation configuration (TLE update),
+and GPS coordinates / Airbus Helicopters site presets.
 Supports dynamic internationalization (EN, FR, JA).
 """
 
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QLabel,
-    QSlider, QDoubleSpinBox, QComboBox, QGroupBox, QPushButton
+    QDoubleSpinBox, QComboBox, QGroupBox, QPushButton
 )
 from PySide6.QtCore import Qt, Signal
 from core.telemetry import AttitudeState, TelemetryManager
@@ -27,7 +27,7 @@ AIRBUS_HELICOPTERS_SITES = {
 
 
 class AttitudeControlWidget(QWidget):
-    attitude_changed = Signal(float, float, float)
+    constellation_changed = Signal(str, bool)  # name, force_download
 
     def __init__(self, telemetry_mgr: TelemetryManager, parent=None):
         super().__init__(parent)
@@ -50,58 +50,36 @@ class AttitudeControlWidget(QWidget):
         scen_layout.addWidget(self.combo_scenario)
         main_layout.addWidget(self.grp_scenario)
 
-        # 2. Attitude Controls (Heading, Pitch, Roll)
-        self.grp_att = QGroupBox()
-        grid = QGridLayout(self.grp_att)
+        # 2. SatCom Constellation Configuration (relocated here)
+        self.grp_sat = QGroupBox()
+        sat_vlayout = QVBoxLayout(self.grp_sat)
+        sat_vlayout.setContentsMargins(6, 6, 6, 6)
+        sat_vlayout.setSpacing(4)
 
-        # Heading
-        self.lbl_hdg = QLabel()
-        grid.addWidget(self.lbl_hdg, 0, 0)
-        self.slider_hdg = QSlider(Qt.Horizontal)
-        self.slider_hdg.setRange(0, 360)
-        self.slider_hdg.setValue(0)
-        self.slider_hdg.valueChanged.connect(self._on_slider_hdg)
-        grid.addWidget(self.slider_hdg, 0, 1)
-        self.spin_hdg = QDoubleSpinBox()
-        self.spin_hdg.setRange(0, 360)
-        self.spin_hdg.setSuffix(" °")
-        self.spin_hdg.valueChanged.connect(self._on_spin_hdg)
-        grid.addWidget(self.spin_hdg, 0, 2)
+        sat_row = QHBoxLayout()
+        self.lbl_constellation = QLabel()
+        sat_row.addWidget(self.lbl_constellation)
 
-        # Pitch
-        self.lbl_pitch = QLabel()
-        grid.addWidget(self.lbl_pitch, 1, 0)
-        self.slider_pitch = QSlider(Qt.Horizontal)
-        self.slider_pitch.setRange(-45, 45)
-        self.slider_pitch.setValue(0)
-        self.slider_pitch.valueChanged.connect(self._on_slider_pitch)
-        grid.addWidget(self.slider_pitch, 1, 1)
-        self.spin_pitch = QDoubleSpinBox()
-        self.spin_pitch.setRange(-45, 45)
-        self.spin_pitch.setSuffix(" °")
-        self.spin_pitch.valueChanged.connect(self._on_spin_pitch)
-        grid.addWidget(self.spin_pitch, 1, 2)
+        self.combo_constellation = QComboBox()
+        self.combo_constellation.addItems(["Starlink", "OneWeb", "Iridium NEXT", "GPS (NAVSTAR)"])
+        self.combo_constellation.currentTextChanged.connect(
+            lambda name: self.constellation_changed.emit(name, False)
+        )
+        sat_row.addWidget(self.combo_constellation, stretch=2)
 
-        # Roll
-        self.lbl_roll = QLabel()
-        grid.addWidget(self.lbl_roll, 2, 0)
-        self.slider_roll = QSlider(Qt.Horizontal)
-        self.slider_roll.setRange(-60, 60)
-        self.slider_roll.setValue(0)
-        self.slider_roll.valueChanged.connect(self._on_slider_roll)
-        grid.addWidget(self.slider_roll, 2, 1)
-        self.spin_roll = QDoubleSpinBox()
-        self.spin_roll.setRange(-60, 60)
-        self.spin_roll.setSuffix(" °")
-        self.spin_roll.valueChanged.connect(self._on_spin_roll)
-        grid.addWidget(self.spin_roll, 2, 2)
+        self.btn_update_tle = QPushButton()
+        self.btn_update_tle.setStyleSheet("background-color: #0284c7; color: white; font-weight: bold; padding: 3px 8px; border-radius: 4px;")
+        self.btn_update_tle.clicked.connect(
+            lambda: self.constellation_changed.emit(self.combo_constellation.currentText(), True)
+        )
+        sat_row.addWidget(self.btn_update_tle, stretch=1)
+        sat_vlayout.addLayout(sat_row)
 
-        # Quick reset button
-        self.btn_level = QPushButton()
-        self.btn_level.clicked.connect(self._on_level_flight)
-        grid.addWidget(self.btn_level, 3, 0, 1, 3)
+        self.lbl_sat_count = QLabel("Loaded: 288 satellites")
+        self.lbl_sat_count.setStyleSheet("color: #38bdf8; font-size: 10px; font-weight: bold;")
+        sat_vlayout.addWidget(self.lbl_sat_count)
 
-        main_layout.addWidget(self.grp_att)
+        main_layout.addWidget(self.grp_sat)
 
         # 3. Position GPS (Airbus Helicopters Sites Presets)
         self.grp_pos = QGroupBox()
@@ -114,7 +92,7 @@ class AttitudeControlWidget(QWidget):
         self.combo_site.addItems(list(AIRBUS_HELICOPTERS_SITES.keys()))
         self.combo_site.activated.connect(self._on_site_activated)
         grid_pos.addWidget(self.combo_site, 0, 1, 1, 3)
-        
+
         # Coordinates (Lat, Lon, Alt)
         grid_pos.addWidget(QLabel("Lat:"), 1, 0)
         self.spin_lat = QDoubleSpinBox()
@@ -141,6 +119,10 @@ class AttitudeControlWidget(QWidget):
 
         main_layout.addWidget(self.grp_pos)
 
+    def set_constellation_info(self, count: int, name: str):
+        """Updates the loaded satellite count status label."""
+        self.lbl_sat_count.setText(f"Loaded: {count} satellites ({name})")
+
     def retranslate_ui(self):
         self.grp_scenario.setTitle(t("sim_profiles"))
         cur_scen = self.combo_scenario.currentIndex()
@@ -154,49 +136,12 @@ class AttitudeControlWidget(QWidget):
         if cur_scen >= 0:
             self.combo_scenario.setCurrentIndex(cur_scen)
 
-        self.grp_att.setTitle(t("attitude_group"))
-        self.lbl_hdg.setText(t("heading_slider"))
-        self.lbl_pitch.setText(t("pitch_slider"))
-        self.lbl_roll.setText(t("roll_slider"))
-        self.btn_level.setText(t("btn_reset_attitude"))
-        self.grp_pos.setTitle(t("site_label"))
+        self.grp_sat.setTitle("🛰️ " + t("constellation_label").replace(":", "").strip())
+        self.lbl_constellation.setText(t("constellation_label"))
+        self.btn_update_tle.setText(t("btn_force_tle"))
+
+        self.grp_pos.setTitle(t("site_label").replace(":", "").strip())
         self.lbl_site.setText(t("site_label"))
-
-    def _on_slider_hdg(self, val):
-        self.spin_hdg.blockSignals(True)
-        self.spin_hdg.setValue(val)
-        self.spin_hdg.blockSignals(False)
-        self.telemetry_mgr.update_manual(heading=float(val))
-
-    def _on_spin_hdg(self, val):
-        self.slider_hdg.blockSignals(True)
-        self.slider_hdg.setValue(int(val))
-        self.slider_hdg.blockSignals(False)
-        self.telemetry_mgr.update_manual(heading=val)
-
-    def _on_slider_pitch(self, val):
-        self.spin_pitch.blockSignals(True)
-        self.spin_pitch.setValue(val)
-        self.spin_pitch.blockSignals(False)
-        self.telemetry_mgr.update_manual(pitch=float(val))
-
-    def _on_spin_pitch(self, val):
-        self.slider_pitch.blockSignals(True)
-        self.slider_pitch.setValue(int(val))
-        self.slider_pitch.blockSignals(False)
-        self.telemetry_mgr.update_manual(pitch=val)
-
-    def _on_slider_roll(self, val):
-        self.spin_roll.blockSignals(True)
-        self.spin_roll.setValue(val)
-        self.spin_roll.blockSignals(False)
-        self.telemetry_mgr.update_manual(roll=float(val))
-
-    def _on_spin_roll(self, val):
-        self.slider_roll.blockSignals(True)
-        self.slider_roll.setValue(int(val))
-        self.slider_roll.blockSignals(False)
-        self.telemetry_mgr.update_manual(roll=val)
 
     def _on_site_activated(self, index: int):
         site_name = self.combo_site.itemText(index)
@@ -227,11 +172,6 @@ class AttitudeControlWidget(QWidget):
             alt_m=self.spin_alt.value()
         )
 
-    def _on_level_flight(self):
-        self.slider_hdg.setValue(0)
-        self.slider_pitch.setValue(0)
-        self.slider_roll.setValue(0)
-
     def _on_scenario_changed(self, idx):
         if idx == 0:
             self.telemetry_mgr.stop_flight_simulation()
@@ -243,33 +183,6 @@ class AttitudeControlWidget(QWidget):
             self.telemetry_mgr.start_flight_simulation("ROLL_BANK_TURN", speed_factor=1.0)
 
     def sync_from_state(self, state: AttitudeState):
-        # Sync Heading if not actively being dragged by mouse
-        if not self.slider_hdg.isSliderDown():
-            self.slider_hdg.blockSignals(True)
-            self.spin_hdg.blockSignals(True)
-            self.slider_hdg.setValue(int(state.heading_deg))
-            self.spin_hdg.setValue(state.heading_deg)
-            self.slider_hdg.blockSignals(False)
-            self.spin_hdg.blockSignals(False)
-
-        # Sync Pitch
-        if not self.slider_pitch.isSliderDown():
-            self.slider_pitch.blockSignals(True)
-            self.spin_pitch.blockSignals(True)
-            self.slider_pitch.setValue(int(state.pitch_deg))
-            self.spin_pitch.setValue(state.pitch_deg)
-            self.slider_pitch.blockSignals(False)
-            self.spin_pitch.blockSignals(False)
-
-        # Sync Roll
-        if not self.slider_roll.isSliderDown():
-            self.slider_roll.blockSignals(True)
-            self.spin_roll.blockSignals(True)
-            self.slider_roll.setValue(int(state.roll_deg))
-            self.spin_roll.setValue(state.roll_deg)
-            self.slider_roll.blockSignals(False)
-            self.spin_roll.blockSignals(False)
-
         # Sync GPS coordinates if altered externally
         if not self.spin_lat.hasFocus():
             self.spin_lat.blockSignals(True)

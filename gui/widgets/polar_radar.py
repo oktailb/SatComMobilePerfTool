@@ -2,22 +2,28 @@
 Polar Radar / Skyview Widget
 Renders sky dome, satellites, helicopter orientation (Heading), antenna beam,
 and rotor/fuselage obstruction zones.
+Integrates vertical Pitch slider, horizontal Roll slider, and direct Heading display/control on Radar.
 Supports Day/Night mode themes and multilingual labels.
 """
 
 import math
-from PySide6.QtWidgets import QWidget
-from PySide6.QtCore import Qt, QPointF, QRectF
+from PySide6.QtWidgets import (
+    QWidget, QVBoxLayout, QHBoxLayout, QLabel, QSlider, QPushButton
+)
+from PySide6.QtCore import Qt, QPointF, QRectF, Signal
 from PySide6.QtGui import (
     QPainter, QColor, QPen, QBrush, QFont, QPainterPath, QRadialGradient
 )
-from core.i18n import t
+from core.i18n import t, register_language_listener
 
 
-class PolarRadarWidget(QWidget):
+class RadarCanvas(QWidget):
+    """Inner canvas rendering the 360-degree celestial dome, satellites, and helicopter orientation."""
+    heading_changed = Signal(float)
+
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setMinimumSize(320, 320)
+        self.setMinimumSize(260, 260)
         self.satellites: list[dict] = []
         self.heading_deg: float = 0.0
         self.pitch_deg: float = 0.0
@@ -39,6 +45,40 @@ class PolarRadarWidget(QWidget):
         else:
             self.primary_sat_name = ""
         self.update()
+
+    def wheelEvent(self, event):
+        delta = event.angleDelta().y()
+        step = 5.0 if (event.modifiers() & Qt.ShiftModifier) else 1.0
+        if delta > 0:
+            new_hdg = (self.heading_deg + step) % 360.0
+        else:
+            new_hdg = (self.heading_deg - step + 360.0) % 360.0
+        self.heading_deg = round(new_hdg, 1)
+        self.heading_changed.emit(self.heading_deg)
+        self.update()
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            self._handle_mouse_angle(event.position())
+
+    def mouseMoveEvent(self, event):
+        if event.buttons() & Qt.LeftButton:
+            self._handle_mouse_angle(event.position())
+
+    def _handle_mouse_angle(self, pos):
+        cx = self.width() / 2.0
+        cy = self.height() / 2.0
+        dx = pos.x() - cx
+        dy = pos.y() - cy
+        dist = math.hypot(dx, dy)
+        size = min(self.width(), self.height()) - 20
+        r_max = size / 2.0
+        # Allow dragging if within reasonable vicinity of the radar
+        if dist <= r_max * 1.25:
+            deg = (math.degrees(math.atan2(dy, dx)) + 90.0 + 360.0) % 360.0
+            self.heading_deg = round(deg, 1)
+            self.heading_changed.emit(self.heading_deg)
+            self.update()
 
     def paintEvent(self, event):
         painter = QPainter(self)
@@ -173,8 +213,43 @@ class PolarRadarWidget(QWidget):
             lbl = f"{sat['name'].replace('STARLINK-', 'SL-')}\n{el:.0f}°"
             painter.drawText(QRectF(sx + 8, sy - 10, 80, 24), Qt.AlignLeft | Qt.AlignVCenter, lbl)
 
+        # Heading Cursor Bug on Radar Outer Rim
+        bug_rad = math.radians(self.heading_deg - 90)
+        bx = cx + r_max * math.cos(bug_rad)
+        by = cy + r_max * math.sin(bug_rad)
+        painter.save()
+        painter.translate(bx, by)
+        painter.rotate(self.heading_deg)
+        bug_path = QPainterPath()
+        bug_path.moveTo(0, 2)
+        bug_path.lineTo(-6, 10)
+        bug_path.lineTo(6, 10)
+        bug_path.closeSubpath()
+        painter.setBrush(QBrush(QColor(56, 189, 248) if self.is_dark_theme else QColor(2, 132, 199)))
+        painter.setPen(QPen(Qt.white, 1))
+        painter.drawPath(bug_path)
+        painter.restore()
+
         # Draw Helicopter Icon in Center
         self._draw_helicopter_icon(painter, cx, cy, self.heading_deg)
+
+        # -------------------------------------------------------------
+        # Direct Heading Readout Badge on Radar (Glass Cockpit Style)
+        # -------------------------------------------------------------
+        badge_w, badge_h = 104, 26
+        badge_rect = QRectF(cx - badge_w / 2.0, cy - r_max + 14, badge_w, badge_h)
+        badge_bg = QColor(15, 23, 42, 230) if self.is_dark_theme else QColor(255, 255, 255, 235)
+        badge_border = QColor(56, 189, 248) if self.is_dark_theme else QColor(2, 132, 199)
+
+        painter.setBrush(QBrush(badge_bg))
+        painter.setPen(QPen(badge_border, 1.5))
+        painter.drawRoundedRect(badge_rect, 6, 6)
+
+        painter.setFont(QFont("Segoe UI", 9, QFont.Bold))
+        text_hdg_col = QColor(56, 189, 248) if self.is_dark_theme else QColor(2, 132, 199)
+        painter.setPen(text_hdg_col)
+        hdg_val_str = f"HDG {int(round(self.heading_deg)) % 360:03d}°"
+        painter.drawText(badge_rect, Qt.AlignCenter, hdg_val_str)
 
     def _draw_helicopter_icon(self, painter: QPainter, cx: float, cy: float, heading_deg: float):
         painter.save()
@@ -220,3 +295,167 @@ class PolarRadarWidget(QWidget):
         painter.drawEllipse(QPointF(0, -2), 3, 3)
 
         painter.restore()
+
+
+class PolarRadarWidget(QWidget):
+    """
+    Composite Radar View Widget:
+    - Center: 360° Polar Radar Canvas with direct Heading badge & interactive mouse wheel/drag
+    - Right: Vertical Pitch Slider (Nose Up/Down: +45° to -45°)
+    - Bottom: Horizontal Roll Slider (Bank Angle: -60° to +60°) & Quick Level Button
+    """
+    pitch_changed = Signal(float)
+    roll_changed = Signal(float)
+    heading_changed = Signal(float)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setMinimumSize(320, 320)
+        self.is_dark_theme = True
+
+        main_layout = QVBoxLayout(self)
+        main_layout.setContentsMargins(4, 4, 4, 4)
+        main_layout.setSpacing(4)
+
+        # Top row: Radar Canvas + Vertical Pitch Slider
+        row_top = QHBoxLayout()
+        row_top.setSpacing(6)
+
+        self.canvas = RadarCanvas(self)
+        self.canvas.heading_changed.connect(self.heading_changed.emit)
+        row_top.addWidget(self.canvas, stretch=1)
+
+        # Pitch control column (Vertical Slider)
+        col_pitch = QVBoxLayout()
+        col_pitch.setAlignment(Qt.AlignCenter)
+        col_pitch.setSpacing(3)
+
+        self.lbl_pitch_title = QLabel("PITCH")
+        self.lbl_pitch_title.setAlignment(Qt.AlignCenter)
+        self.lbl_pitch_title.setStyleSheet("font-size: 10px; font-weight: bold; color: #38bdf8;")
+        col_pitch.addWidget(self.lbl_pitch_title)
+
+        lbl_pitch_top = QLabel("+45°")
+        lbl_pitch_top.setAlignment(Qt.AlignCenter)
+        lbl_pitch_top.setStyleSheet("font-size: 8px; color: #94a3b8;")
+        col_pitch.addWidget(lbl_pitch_top)
+
+        # Vertical pitch slider: max 45 (top), min -45 (bottom)
+        self.slider_pitch = QSlider(Qt.Vertical)
+        self.slider_pitch.setRange(-45, 45)
+        self.slider_pitch.setValue(0)
+        self.slider_pitch.setTickPosition(QSlider.TicksRight)
+        self.slider_pitch.setTickInterval(15)
+        self.slider_pitch.valueChanged.connect(self._on_pitch_slider_changed)
+        col_pitch.addWidget(self.slider_pitch, alignment=Qt.AlignCenter, stretch=1)
+
+        lbl_pitch_bot = QLabel("-45°")
+        lbl_pitch_bot.setAlignment(Qt.AlignCenter)
+        lbl_pitch_bot.setStyleSheet("font-size: 8px; color: #94a3b8;")
+        col_pitch.addWidget(lbl_pitch_bot)
+
+        self.lbl_pitch_val = QLabel("+0.0°")
+        self.lbl_pitch_val.setAlignment(Qt.AlignCenter)
+        self.lbl_pitch_val.setStyleSheet("font-size: 10px; font-weight: bold; color: #f8fafc; background: #1e293b; padding: 2px 4px; border-radius: 4px; min-width: 42px;")
+        col_pitch.addWidget(self.lbl_pitch_val)
+
+        row_top.addLayout(col_pitch)
+        main_layout.addLayout(row_top, stretch=1)
+
+        # Bottom row: Horizontal Roll Slider
+        row_roll = QHBoxLayout()
+        row_roll.setSpacing(6)
+
+        self.lbl_roll_title = QLabel("ROLL")
+        self.lbl_roll_title.setStyleSheet("font-size: 10px; font-weight: bold; color: #38bdf8;")
+        row_roll.addWidget(self.lbl_roll_title)
+
+        lbl_roll_left = QLabel("-60°")
+        lbl_roll_left.setStyleSheet("font-size: 8px; color: #94a3b8;")
+        row_roll.addWidget(lbl_roll_left)
+
+        self.slider_roll = QSlider(Qt.Horizontal)
+        self.slider_roll.setRange(-60, 60)
+        self.slider_roll.setValue(0)
+        self.slider_roll.setTickPosition(QSlider.TicksBelow)
+        self.slider_roll.setTickInterval(15)
+        self.slider_roll.valueChanged.connect(self._on_roll_slider_changed)
+        row_roll.addWidget(self.slider_roll, stretch=1)
+
+        lbl_roll_right = QLabel("+60°")
+        lbl_roll_right.setStyleSheet("font-size: 8px; color: #94a3b8;")
+        row_roll.addWidget(lbl_roll_right)
+
+        self.lbl_roll_val = QLabel("+0.0°")
+        self.lbl_roll_val.setStyleSheet("font-size: 10px; font-weight: bold; color: #f8fafc; background: #1e293b; padding: 2px 4px; border-radius: 4px; min-width: 42px; text-align: center;")
+        self.lbl_roll_val.setAlignment(Qt.AlignCenter)
+        row_roll.addWidget(self.lbl_roll_val)
+
+        self.btn_level = QPushButton("⟲ Level")
+        self.btn_level.setToolTip("Reset Pitch & Roll to level flight (0°)")
+        self.btn_level.setStyleSheet("font-size: 10px; padding: 2px 8px; background-color: #334155; color: #f8fafc; border-radius: 4px;")
+        self.btn_level.clicked.connect(self._on_level_clicked)
+        row_roll.addWidget(self.btn_level)
+
+        main_layout.addLayout(row_roll)
+
+        self.retranslate_ui()
+        register_language_listener(lambda _: self.retranslate_ui())
+
+    def set_theme(self, is_dark: bool):
+        self.is_dark_theme = is_dark
+        self.canvas.set_theme(is_dark)
+
+        accent = "#38bdf8" if is_dark else "#0284c7"
+        val_bg = "#1e293b" if is_dark else "#e2e8f0"
+        val_fg = "#f8fafc" if is_dark else "#0f172a"
+        btn_bg = "#334155" if is_dark else "#cbd5e1"
+        btn_fg = "#f8fafc" if is_dark else "#0f172a"
+
+        self.lbl_pitch_title.setStyleSheet(f"font-size: 10px; font-weight: bold; color: {accent};")
+        self.lbl_roll_title.setStyleSheet(f"font-size: 10px; font-weight: bold; color: {accent};")
+        self.lbl_pitch_val.setStyleSheet(f"font-size: 10px; font-weight: bold; color: {val_fg}; background: {val_bg}; padding: 2px 4px; border-radius: 4px; min-width: 42px;")
+        self.lbl_roll_val.setStyleSheet(f"font-size: 10px; font-weight: bold; color: {val_fg}; background: {val_bg}; padding: 2px 4px; border-radius: 4px; min-width: 42px; text-align: center;")
+        self.btn_level.setStyleSheet(f"font-size: 10px; padding: 2px 8px; background-color: {btn_bg}; color: {btn_fg}; border-radius: 4px;")
+
+    def retranslate_ui(self):
+        self.lbl_pitch_title.setText(t("pitch_slider").split("(")[0].strip() if "(" in t("pitch_slider") else "PITCH")
+        self.lbl_roll_title.setText(t("roll_slider").split("(")[0].strip() if "(" in t("roll_slider") else "ROLL")
+        self.btn_level.setText("⟲ " + t("btn_reset_attitude").replace("Reset ", "").replace("Remettre à ", ""))
+
+    def update_data(self, satellites: list[dict], heading_deg: float, pitch_deg: float, roll_deg: float):
+        self.canvas.update_data(satellites, heading_deg, pitch_deg, roll_deg)
+
+        if not self.slider_pitch.isSliderDown():
+            self.slider_pitch.blockSignals(True)
+            self.slider_pitch.setValue(int(round(pitch_deg)))
+            self.slider_pitch.blockSignals(False)
+            self.lbl_pitch_val.setText(f"{pitch_deg:+.1f}°")
+
+        if not self.slider_roll.isSliderDown():
+            self.slider_roll.blockSignals(True)
+            self.slider_roll.setValue(int(round(roll_deg)))
+            self.slider_roll.blockSignals(False)
+            self.lbl_roll_val.setText(f"{roll_deg:+.1f}°")
+
+    def _on_pitch_slider_changed(self, val: int):
+        fval = float(val)
+        self.lbl_pitch_val.setText(f"{fval:+.1f}°")
+        self.pitch_changed.emit(fval)
+
+    def _on_roll_slider_changed(self, val: int):
+        fval = float(val)
+        self.lbl_roll_val.setText(f"{fval:+.1f}°")
+        self.roll_changed.emit(fval)
+
+    def _on_level_clicked(self):
+        self.slider_pitch.blockSignals(True)
+        self.slider_roll.blockSignals(True)
+        self.slider_pitch.setValue(0)
+        self.slider_roll.setValue(0)
+        self.lbl_pitch_val.setText("+0.0°")
+        self.lbl_roll_val.setText("+0.0°")
+        self.slider_pitch.blockSignals(False)
+        self.slider_roll.blockSignals(False)
+        self.pitch_changed.emit(0.0)
+        self.roll_changed.emit(0.0)

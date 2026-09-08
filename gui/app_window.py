@@ -217,6 +217,7 @@ class HelicopterSatComBenchWindow(QMainWindow):
     recording_state_signal = Signal(bool, str)
     test_running_signal = Signal(bool)
     test_finished_signal = Signal(dict)
+    constellation_updated_signal = Signal(int, str)
 
     def __init__(self):
         super().__init__()
@@ -249,10 +250,12 @@ class HelicopterSatComBenchWindow(QMainWindow):
         self.recording_state_signal.connect(self.ctrl_panel.set_recording_state)
         self.test_running_signal.connect(self.ctrl_panel.set_test_running)
         self.test_finished_signal.connect(self._apply_test_finished)
+        self.constellation_updated_signal.connect(self.attitude_ctrl.set_constellation_info)
         register_language_listener(lambda _: self.retranslate_ui())
 
-        # Initial satellite calculation
+        # Initial satellite calculation & constellation status sync
         self._update_satellite_positions()
+        self.attitude_ctrl.set_constellation_info(len(self.sat_engine.satellites), self.sat_engine.current_constellation)
 
         # 4. High-performance UI & Charts Render Timer (30 FPS)
         self.ui_timer = QTimer(self)
@@ -329,6 +332,10 @@ class HelicopterSatComBenchWindow(QMainWindow):
 
         self.tabs_visu = QTabWidget()
         self.radar_widget = PolarRadarWidget()
+        self.radar_widget.pitch_changed.connect(lambda p: self.telemetry_mgr.update_manual(pitch=p))
+        self.radar_widget.roll_changed.connect(lambda r: self.telemetry_mgr.update_manual(roll=r))
+        self.radar_widget.heading_changed.connect(lambda h: self.telemetry_mgr.update_manual(heading=h))
+
         self.heatmap_widget = AntennaHeatmapWidget()
         self.mobile_widget = MobileReceiverWidget(self.mobile_receiver)
 
@@ -338,6 +345,7 @@ class HelicopterSatComBenchWindow(QMainWindow):
         left_layout.addWidget(self.tabs_visu, stretch=2)
 
         self.attitude_ctrl = AttitudeControlWidget(self.telemetry_mgr)
+        self.attitude_ctrl.constellation_changed.connect(self._on_constellation_changed)
         left_layout.addWidget(self.attitude_ctrl, stretch=1)
         splitter.addWidget(left_widget)
 
@@ -354,7 +362,6 @@ class HelicopterSatComBenchWindow(QMainWindow):
         self.ctrl_panel.start_suite_requested.connect(self._on_start_suite)
         self.ctrl_panel.start_360_audit_requested.connect(self._on_start_360_audit)
         self.ctrl_panel.stop_test_requested.connect(self._on_stop_test)
-        self.ctrl_panel.constellation_changed.connect(self._on_constellation_changed)
         self.ctrl_panel.record_toggle_requested.connect(self._on_record_toggle)
         self.ctrl_panel.pure_python_toggled.connect(self._on_pure_python_toggled)
         self.ctrl_panel.bench_interface_changed.connect(self._on_bench_interface_changed)
@@ -411,6 +418,11 @@ class HelicopterSatComBenchWindow(QMainWindow):
         self.tabs_visu.setTabText(0, t("tab_radar"))
         self.tabs_visu.setTabText(1, t("tab_heatmap"))
         self.tabs_visu.setTabText(2, t("tab_mobile"))
+
+        self.radar_widget.retranslate_ui()
+        self.attitude_ctrl.retranslate_ui()
+        self.charts_widget.retranslate_ui()
+        self.ctrl_panel.retranslate_ui()
 
         self._show_status(t("status_ready"))
 
@@ -753,6 +765,7 @@ class HelicopterSatComBenchWindow(QMainWindow):
             cnt = self.sat_engine.load_constellation(name, force_download=force_download)
             self._log(f"Loaded {cnt} satellites for {name}.")
             self._update_satellite_positions()
+            self.constellation_updated_signal.emit(cnt, name)
 
         threading.Thread(target=_load_async, daemon=True).start()
 

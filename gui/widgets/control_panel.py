@@ -51,26 +51,6 @@ class ControlPanelWidget(QWidget):
         layout.setContentsMargins(4, 4, 4, 4)
         layout.setSpacing(6)
 
-        # 1. Satellite Constellation Setup
-        self.grp_sat = QGroupBox()
-        sat_layout = QHBoxLayout(self.grp_sat)
-        self.lbl_constellation = QLabel()
-        sat_layout.addWidget(self.lbl_constellation)
-
-        self.combo_constellation = QComboBox()
-        self.combo_constellation.addItems(["Starlink", "OneWeb", "Iridium NEXT", "GPS (NAVSTAR)"])
-        self.combo_constellation.currentTextChanged.connect(
-            lambda name: self.constellation_changed.emit(name, False)
-        )
-        sat_layout.addWidget(self.combo_constellation, stretch=2)
-
-        self.btn_update_tle = QPushButton()
-        self.btn_update_tle.clicked.connect(
-            lambda: self.constellation_changed.emit(self.combo_constellation.currentText(), True)
-        )
-        sat_layout.addWidget(self.btn_update_tle, stretch=1)
-        layout.addWidget(self.grp_sat)
-
         # 2. SatCom Dedicated Network Adapter Binding
         self.grp_iface = QGroupBox()
         iface_layout = QHBoxLayout(self.grp_iface)
@@ -552,10 +532,6 @@ class ControlPanelWidget(QWidget):
         self.bench_interface_changed.emit(ip if ip else "auto")
 
     def retranslate_ui(self):
-        self.grp_sat.setTitle(t("ctrl_test_config"))
-        self.lbl_constellation.setText(t("constellation_label"))
-        self.btn_update_tle.setText(t("btn_force_tle"))
-
         self.grp_iface.setTitle(t("bench_iface_label"))
         self.lbl_bench_iface.setText(t("network_iface_label"))
 
