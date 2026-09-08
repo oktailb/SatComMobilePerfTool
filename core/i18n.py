@@ -335,6 +335,61 @@ TRANSLATIONS = {
         "fr": "❌ Serveur {server}:5201 injoignable : {error}",
         "ja": "❌ サーバー {server}:5201 接続エラー: {error}",
     },
+    "server_status_desc_online": {
+        "en": "🟢 Online (TCP RTT ~{rtt} ms)",
+        "fr": "🟢 En ligne (RTT TCP ~{rtt} ms)",
+        "ja": "🟢 オンライン (TCP RTT ~{rtt} ms)",
+    },
+    "lbl_server_status_title": {
+        "en": "Server Status:",
+        "fr": "Statut Serveur :",
+        "ja": "サーバー状態:",
+    },
+    "server_status_desc_busy": {
+        "en": "🟠 Server Busy (another test in progress - try again later)",
+        "fr": "🟠 Serveur Occupé (test en cours par un autre client - réessayez plus tard)",
+        "ja": "🟠 サーバー混雑中 (他クライアントがテスト中 - しばらくお待ちください)",
+    },
+    "server_status_desc_offline": {
+        "en": "🔴 Offline / Unreachable ({msg})",
+        "fr": "🔴 Inaccessible / Hors ligne ({msg})",
+        "ja": "🔴 オフライン / 接続不可 ({msg})",
+    },
+    "server_status_desc_checking": {
+        "en": "🔄 Checking server availability...",
+        "fr": "🔄 Test de disponibilité du serveur...",
+        "ja": "🔄 接続確認中...",
+    },
+    "server_status_desc_unknown": {
+        "en": "⚪ Status unknown (click 🔄 to check)",
+        "fr": "⚪ Statut non testé (cliquer 🔄 pour tester)",
+        "ja": "⚪ 未確認 (🔄 をクリックして確認)",
+    },
+    "server_status_desc_local_ready": {
+        "en": "🟢 Local iperf3 server ready (127.0.0.1:5201)",
+        "fr": "🟢 Serveur local iperf3 opérationnel (127.0.0.1:5201)",
+        "ja": "🟢 内蔵ローカルサーバー稼働中 (127.0.0.1:5201)",
+    },
+    "server_status_desc_local_stopped": {
+        "en": "⚪ Local server stopped (Check box to start)",
+        "fr": "⚪ Serveur local arrêté (Cocher la case pour démarrer)",
+        "ja": "⚪ 内蔵ローカルサーバー停止中 (開始するにはチェック)",
+    },
+    "server_status_busy_badge": {
+        "en": "Busy",
+        "fr": "Occupé",
+        "ja": "ビジー",
+    },
+    "server_status_offline_badge": {
+        "en": "Offline",
+        "fr": "Inaccessible",
+        "ja": "停止中",
+    },
+    "btn_refresh_server_tip": {
+        "en": "Refresh server health & availability (Fast TCP ping)",
+        "fr": "Actualiser la disponibilité du serveur (Ping TCP rapide)",
+        "ja": "サーバー稼働状態を今すぐ再確認 (高速TCP Ping)",
+    },
     "proto_label": {
         "en": "Protocol:",
         "fr": "Protocole :",

@@ -127,8 +127,24 @@ def test_full_pipeline():
     print(f"    Loopback test: {diag['loopback_test']}")
     print(f"    Detected interfaces count: {len(diag['interfaces'])}")
 
+    # 6. Test Server Health Monitoring (Non-invasive TCP ping)
+    print("\n[7] Testing Server Health Monitoring (Non-Invasive Semi-Live Status)...")
+    from core.server_presets import get_server_health_checker, find_preset_by_id
+    checker = get_server_health_checker()
+    p_tokyo = find_preset_by_id("jp_tokyo_hist")
+    assert p_tokyo is not None
+    st_tokyo = checker._probe_preset_tcp(p_tokyo)
+    print(f"    Tokyo Server Status: {st_tokyo.icon} {st_tokyo.state.upper()} (RTT: {st_tokyo.rtt_ms:.1f} ms)")
+    assert st_tokyo.state in ("online", "offline", "busy")
+    p_local = find_preset_by_id("local_loopback")
+    st_local = checker._probe_preset_tcp(p_local)
+    print(f"    Local Loopback Status: {st_local.icon} {st_local.state.upper()} ({st_local.message})")
+    checker.stop()
+    print("    Server health checker validated without iperf3 benchmark spam.")
+
     print("\n[SUCCESS] Pipeline and all enhancements validated successfully!", flush=True)
 
 
 if __name__ == "__main__":
     test_full_pipeline()
+

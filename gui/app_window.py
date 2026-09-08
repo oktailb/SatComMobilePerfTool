@@ -19,6 +19,7 @@ from core.telemetry import TelemetryManager, AttitudeState
 from core.net_engine import NetworkBenchmarkEngine, LiveNetworkMetric
 from core.recorder import SessionRecorder
 from core.mobile_telemetry import MobileTelemetryReceiver
+from core.server_presets import get_server_health_checker
 from core.i18n import t, set_language, get_current_language, register_language_listener
 
 from gui.widgets.polar_radar import PolarRadarWidget
@@ -513,25 +514,35 @@ class HelicopterSatComBenchWindow(QMainWindow):
         self._log(f"Probing iperf3 server {server}:5201...")
         def _do_probe():
             ok, msg = self.net_engine.probe_server(server, port=5201, timeout_sec=2.0)
+            checker = get_server_health_checker()
             if ok:
                 self._log(f"✅ {msg}")
                 self._show_status(f"Server {server}:5201 OK", 5000)
+                checker.set_status_by_address(server, state="online", message=msg)
             else:
                 self._log(f"❌ {msg}")
                 self._show_status(f"Server {server}:5201 UNREACHABLE", 7000)
+                if "busy" in msg.lower():
+                    checker.set_status_by_address(server, state="busy", message=msg)
+                else:
+                    checker.set_status_by_address(server, state="offline", message=msg)
         threading.Thread(target=_do_probe, daemon=True).start()
 
     def _on_local_server_toggled(self, enabled: bool):
+        checker = get_server_health_checker()
         if enabled:
             ok, msg = self.net_engine.start_local_server(port=5201)
             if ok:
                 self._log(f"🖥️ {msg}")
                 self._show_status(msg, 5000)
+                checker.set_status("local_loopback", state="online", rtt_ms=0.2, message="Local server ready")
             else:
                 self._log(f"⚠️ {msg}")
                 self._show_status(msg, 5000)
+                checker.set_status("local_loopback", state="offline", message=msg)
         else:
             self.net_engine.stop_local_server()
+            checker.set_status("local_loopback", state="offline", message="Local server stopped")
             self._log("🖥️ Local iperf3 server stopped.")
 
     def _on_start_single_test(self, server: str, proto: str, direction: str, bw: str, dur: int):
@@ -592,10 +603,17 @@ class HelicopterSatComBenchWindow(QMainWindow):
         
         # Pre-flight probe check
         ok, probe_msg = self.net_engine.probe_server(server, port=5201, timeout_sec=2.0)
+        checker = get_server_health_checker()
         if not ok:
             self._log(f"⚠️ Pre-check Warning: {probe_msg}")
             self._set_stepper(f"⚠️ Warning: {probe_msg}", alert_type="warning")
+            if "busy" in probe_msg.lower():
+                checker.set_status_by_address(server, state="busy", message=probe_msg)
+            else:
+                checker.set_status_by_address(server, state="offline", message=probe_msg)
             time.sleep(1.0)
+        else:
+            checker.set_status_by_address(server, state="online", message=probe_msg)
 
         steps = [
             ("UDP", "DOWNLOAD", t("fte_stepper_phase_1")),
@@ -705,13 +723,20 @@ class HelicopterSatComBenchWindow(QMainWindow):
         self.recorder.set_last_iperf_summary(summary)
         self._set_test_running(False)
         is_ok = summary.get("success", True)
+        checker = get_server_health_checker()
+        server_target = self.ctrl_panel.edit_server.text().strip()
         if is_ok:
             self._set_stepper(t("fte_stepper_idle"))
             self._log(f"✅ Test completed ({summary.get('protocol', 'TEST')} {summary.get('direction', '')}).")
+            checker.set_status_by_address(server_target, state="online", message="Test completed successfully")
         else:
             err = summary.get("error", "iperf3 connection failed")
             self._set_stepper(f"⚠️ Test Error: {err}", alert_type="warning")
             self._log(f"❌ Test Failed: {err}")
+            if "busy" in err.lower():
+                checker.set_status_by_address(server_target, state="busy", message=err)
+            else:
+                checker.set_status_by_address(server_target, state="offline", message=err)
 
     def _on_constellation_changed(self, name: str, force_download: bool):
         self._log(f"Loading constellation '{name}' (Force download: {force_download})...")

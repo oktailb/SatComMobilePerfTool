@@ -10,10 +10,13 @@ from PySide6.QtWidgets import (
     QLineEdit, QComboBox, QSpinBox, QPushButton, QGroupBox,
     QCheckBox
 )
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import Qt, Signal, QTimer
 from core.i18n import t, register_language_listener, get_current_language
 from core.mobile_telemetry import get_network_interfaces
-from core.server_presets import get_presets_for_region, SERVER_PRESETS, ServerPreset
+from core.server_presets import (
+    get_presets_for_region, SERVER_PRESETS, ServerPreset,
+    find_preset_by_id, get_server_health_checker, ServerHealthStatus
+)
 
 
 class ControlPanelWidget(QWidget):
@@ -32,9 +35,16 @@ class ControlPanelWidget(QWidget):
         super().__init__(parent)
         self._previous_server_ip = "89.187.160.1"
         self._advanced_visible = False
+        self.health_checker = get_server_health_checker()
         self._init_ui()
         self.retranslate_ui()
         register_language_listener(lambda _: self.retranslate_ui())
+
+        # Periodic UI sync for server health status (every 1.5s)
+        self._health_timer = QTimer(self)
+        self._health_timer.setInterval(1500)
+        self._health_timer.timeout.connect(self._sync_server_health_ui)
+        self._health_timer.start()
 
     def _init_ui(self):
         layout = QVBoxLayout(self)
@@ -100,7 +110,31 @@ class ControlPanelWidget(QWidget):
         self.combo_server_preset = QComboBox()
         self.combo_server_preset.currentIndexChanged.connect(self._on_preset_changed)
         row_preset.addWidget(self.combo_server_preset, stretch=3)
+
+        self.btn_refresh_server = QPushButton("🔄")
+        self.btn_refresh_server.setMaximumWidth(30)
+        self.btn_refresh_server.setToolTip("Refresh server health & availability (Fast TCP ping)")
+        self.btn_refresh_server.setStyleSheet(
+            "background-color: #334155; color: #f8fafc; font-weight: bold; border-radius: 4px; padding: 2px 6px;"
+        )
+        self.btn_refresh_server.clicked.connect(self._on_refresh_server_clicked)
+        row_preset.addWidget(self.btn_refresh_server)
+
         srv_layout.addLayout(row_preset)
+
+        # Row 1.5: Dedicated Live Health Badge
+        row_status = QHBoxLayout()
+        self.lbl_server_status_title = QLabel("Server Status:")
+        self.lbl_server_status_title.setStyleSheet("font-size: 10px; color: #94a3b8; font-weight: bold;")
+        row_status.addWidget(self.lbl_server_status_title)
+
+        self.lbl_server_status = QLabel("⚪ Initializing...")
+        self.lbl_server_status.setStyleSheet(
+            "background-color: rgba(100, 116, 139, 0.15); color: #94a3b8; "
+            "border: 1px solid rgba(148, 163, 184, 0.25); border-radius: 4px; padding: 2px 6px; font-size: 10px; font-weight: bold;"
+        )
+        row_status.addWidget(self.lbl_server_status, stretch=1)
+        srv_layout.addLayout(row_status)
 
         # Row 2: Target IP/Host, [🔍 Test] probe button, and Local Server toggle
         row_target = QHBoxLayout()
@@ -281,7 +315,9 @@ class ControlPanelWidget(QWidget):
         self.combo_server_preset.blockSignals(True)
         self.combo_server_preset.clear()
         for p in presets:
-            self.combo_server_preset.addItem(p.get_localized_label(lang), p.id)
+            status = self.health_checker.get_status(p.id)
+            label = self._format_preset_label(p, status, lang)
+            self.combo_server_preset.addItem(label, p.id)
 
         idx = 0
         for i in range(self.combo_server_preset.count()):
@@ -290,6 +326,113 @@ class ControlPanelWidget(QWidget):
                 break
         self.combo_server_preset.setCurrentIndex(idx)
         self.combo_server_preset.blockSignals(False)
+        self._update_server_status_badge(cur_preset_id)
+
+    def _format_preset_label(self, preset: ServerPreset, status: ServerHealthStatus, lang: str) -> str:
+        base_label = preset.get_localized_label(lang)
+        if preset.id == "custom_manual":
+            return f"✏️ {base_label}"
+        if preset.id == "local_loopback":
+            if status.state == "online":
+                return f"🟢 {base_label} [Ready]"
+            return f"⚪ {base_label} [Stopped]"
+
+        if status.state == "online":
+            rtt_str = f" [{int(status.rtt_ms)}ms]" if status.rtt_ms is not None else ""
+            return f"🟢 {base_label}{rtt_str}"
+        elif status.state == "busy":
+            return f"🟠 {base_label} [{t('server_status_busy_badge')}]"
+        elif status.state == "offline":
+            return f"🔴 {base_label} [{t('server_status_offline_badge')}]"
+        elif status.state == "checking":
+            return f"🔄 {base_label}..."
+        return f"⚪ {base_label}"
+
+    def _sync_server_health_ui(self):
+        cur_preset_id = self.combo_server_preset.currentData()
+        if not cur_preset_id:
+            return
+        lang = get_current_language()
+        # In-place update of combo item texts without losing focus or selection
+        for i in range(self.combo_server_preset.count()):
+            pid = self.combo_server_preset.itemData(i)
+            if not pid:
+                continue
+            preset = find_preset_by_id(pid)
+            if not preset:
+                continue
+            status = self.health_checker.get_status(pid)
+            new_text = self._format_preset_label(preset, status, lang)
+            if self.combo_server_preset.itemText(i) != new_text:
+                self.combo_server_preset.setItemText(i, new_text)
+
+        self._update_server_status_badge(cur_preset_id)
+
+    def _update_server_status_badge(self, preset_id: str):
+        preset = find_preset_by_id(preset_id)
+        if not preset or preset.id == "custom_manual":
+            self.lbl_server_status.setText(t("server_status_desc_unknown"))
+            self.lbl_server_status.setStyleSheet(
+                "background-color: rgba(100, 116, 139, 0.15); color: #94a3b8; "
+                "border: 1px solid rgba(148, 163, 184, 0.25); border-radius: 4px; padding: 2px 6px; font-size: 10px; font-weight: bold;"
+            )
+            return
+
+        status = self.health_checker.get_status(preset_id)
+        if preset.id == "local_loopback":
+            if status.state == "online":
+                self.lbl_server_status.setText(t("server_status_desc_local_ready"))
+                self.lbl_server_status.setStyleSheet(
+                    "background-color: rgba(34, 197, 94, 0.15); color: #22c55e; "
+                    "border: 1px solid rgba(34, 197, 94, 0.3); border-radius: 4px; padding: 2px 6px; font-size: 10px; font-weight: bold;"
+                )
+            else:
+                self.lbl_server_status.setText(t("server_status_desc_local_stopped"))
+                self.lbl_server_status.setStyleSheet(
+                    "background-color: rgba(100, 116, 139, 0.15); color: #94a3b8; "
+                    "border: 1px solid rgba(148, 163, 184, 0.25); border-radius: 4px; padding: 2px 6px; font-size: 10px; font-weight: bold;"
+                )
+            return
+
+        if status.state == "online":
+            rtt = status.rtt_ms if status.rtt_ms is not None else 0.0
+            self.lbl_server_status.setText(t("server_status_desc_online", rtt=f"{rtt:.0f}"))
+            self.lbl_server_status.setStyleSheet(
+                "background-color: rgba(34, 197, 94, 0.15); color: #22c55e; "
+                "border: 1px solid rgba(34, 197, 94, 0.3); border-radius: 4px; padding: 2px 6px; font-size: 10px; font-weight: bold;"
+            )
+        elif status.state == "busy":
+            self.lbl_server_status.setText(t("server_status_desc_busy"))
+            self.lbl_server_status.setStyleSheet(
+                "background-color: rgba(249, 115, 22, 0.15); color: #f97316; "
+                "border: 1px solid rgba(249, 115, 22, 0.3); border-radius: 4px; padding: 2px 6px; font-size: 10px; font-weight: bold;"
+            )
+        elif status.state == "offline":
+            msg = status.message or "Timeout"
+            self.lbl_server_status.setText(t("server_status_desc_offline", msg=msg))
+            self.lbl_server_status.setStyleSheet(
+                "background-color: rgba(239, 68, 68, 0.15); color: #ef4444; "
+                "border: 1px solid rgba(239, 68, 68, 0.3); border-radius: 4px; padding: 2px 6px; font-size: 10px; font-weight: bold;"
+            )
+        elif status.state == "checking":
+            self.lbl_server_status.setText(t("server_status_desc_checking"))
+            self.lbl_server_status.setStyleSheet(
+                "background-color: rgba(56, 189, 248, 0.15); color: #38bdf8; "
+                "border: 1px solid rgba(56, 189, 248, 0.3); border-radius: 4px; padding: 2px 6px; font-size: 10px; font-weight: bold;"
+            )
+        else:
+            self.lbl_server_status.setText(t("server_status_desc_unknown"))
+            self.lbl_server_status.setStyleSheet(
+                "background-color: rgba(100, 116, 139, 0.15); color: #94a3b8; "
+                "border: 1px solid rgba(148, 163, 184, 0.25); border-radius: 4px; padding: 2px 6px; font-size: 10px; font-weight: bold;"
+            )
+
+    def _on_refresh_server_clicked(self):
+        pid = self.combo_server_preset.currentData()
+        if pid:
+            self.health_checker.set_status(pid, state="checking", message="Checking...")
+            self._update_server_status_badge(pid)
+            self.health_checker.request_check(pid, immediate=True)
 
     def _on_region_changed(self, index: int):
         region_key = self.combo_region.itemData(index) or "all"
@@ -300,6 +443,9 @@ class ControlPanelWidget(QWidget):
         preset_id = self.combo_server_preset.itemData(index)
         if not preset_id:
             return
+
+        self.health_checker.set_active_preset_id(preset_id)
+        self._update_server_status_badge(preset_id)
 
         preset = next((p for p in SERVER_PRESETS if p.id == preset_id), None)
         if not preset:
@@ -352,6 +498,10 @@ class ControlPanelWidget(QWidget):
         self.btn_start_360_audit.setEnabled(not running)
         self.btn_start_single.setEnabled(not running)
         self.btn_stop.setEnabled(running)
+        if running:
+            self.health_checker.pause()
+        else:
+            self.health_checker.resume()
 
     def set_stepper_status(self, text: str, alert_type: str = "idle"):
         self.lbl_fte_stepper.setText(text)
@@ -412,6 +562,8 @@ class ControlPanelWidget(QWidget):
         self.grp_server.setTitle(t("server_label"))
         self.lbl_server_region.setText(t("server_location_label"))
         self.lbl_server_preset.setText(t("server_preset_label"))
+        self.lbl_server_status_title.setText(t("lbl_server_status_title"))
+        self.btn_refresh_server.setToolTip(t("btn_refresh_server_tip"))
         self.lbl_server.setText(t("server_label"))
         self.btn_probe_server.setText(t("btn_probe_server"))
         self.chk_local_server.setText(t("chk_local_server"))
