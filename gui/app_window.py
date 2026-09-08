@@ -216,6 +216,7 @@ class HelicopterSatComBenchWindow(QMainWindow):
     stepper_signal = Signal(str, str)
     recording_state_signal = Signal(bool, str)
     test_running_signal = Signal(bool)
+    test_finished_signal = Signal(dict)
 
     def __init__(self):
         super().__init__()
@@ -247,6 +248,7 @@ class HelicopterSatComBenchWindow(QMainWindow):
         self.stepper_signal.connect(self.ctrl_panel.set_stepper_status)
         self.recording_state_signal.connect(self.ctrl_panel.set_recording_state)
         self.test_running_signal.connect(self.ctrl_panel.set_test_running)
+        self.test_finished_signal.connect(self._apply_test_finished)
         register_language_listener(lambda _: self.retranslate_ui())
 
         # Initial satellite calculation
@@ -720,6 +722,12 @@ class HelicopterSatComBenchWindow(QMainWindow):
         self._log("Test stopped by user.")
 
     def _on_test_finished(self, summary: dict):
+        """Worker thread callback: safely dispatches test completion to GUI thread via Qt Signal."""
+        self.test_finished_signal.emit(summary)
+
+    @Slot(dict)
+    def _apply_test_finished(self, summary: dict):
+        """Executes safely on the main Qt GUI thread."""
         self.recorder.set_last_iperf_summary(summary)
         self._set_test_running(False)
         is_ok = summary.get("success", True)

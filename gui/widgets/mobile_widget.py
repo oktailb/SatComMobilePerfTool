@@ -15,7 +15,7 @@ from PySide6.QtWidgets import (
     QButtonGroup, QLineEdit, QComboBox, QPushButton, QGroupBox,
     QSpinBox, QCheckBox, QMessageBox, QFrame, QTextEdit, QDialog
 )
-from PySide6.QtCore import Qt, QTimer
+from PySide6.QtCore import Qt, QTimer, Signal, Slot
 from PySide6.QtGui import QPixmap, QImage, QPainter, QColor, QFont
 from core.mobile_telemetry import (
     MobileTelemetryReceiver, get_network_interfaces, SERIAL_AVAILABLE
@@ -24,12 +24,15 @@ from core.i18n import t, register_language_listener
 
 
 class MobileReceiverWidget(QWidget):
+    status_change_signal = Signal(str, bool)
+
     def __init__(self, receiver: MobileTelemetryReceiver, parent=None):
         super().__init__(parent)
         self.receiver = receiver
         self._init_ui()
 
-        # Connect receiver callback
+        # Connect receiver callback via thread-safe Qt signal
+        self.status_change_signal.connect(self._apply_receiver_status)
         self.receiver.on_status_change = self._on_receiver_status_change
 
         # Timer to refresh packet stats
@@ -486,6 +489,12 @@ class MobileReceiverWidget(QWidget):
         self.badge_tare.setText("Tare: 0.0°")
 
     def _on_receiver_status_change(self, msg: str, is_ok: bool):
+        """Worker-thread callback: safely dispatches status updates to the Qt main thread via signal."""
+        self.status_change_signal.emit(msg, is_ok)
+
+    @Slot(str, bool)
+    def _apply_receiver_status(self, msg: str, is_ok: bool):
+        """Executes safely on the Qt GUI main thread."""
         color = "#10b981" if is_ok else "#ef4444"
         self.badge_status.setText(f"{t('badge_state_active') if is_ok else t('badge_state_stopped')}: {msg}")
         self.badge_status.setStyleSheet(f"background: #1e293b; padding: 3px 8px; border-radius: 4px; color: {color}; font-weight: bold; font-size: 11px;")

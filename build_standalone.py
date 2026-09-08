@@ -34,8 +34,6 @@ def build_portable_package(single_file: bool = False):
         subprocess.check_call([sys.executable, "-m", "pip", "install", "pyinstaller"])
 
     entry_point = os.path.join(PROJECT_DIR, "main.py")
-    icon_path = os.path.join(PROJECT_DIR, "speedtestookla.png")
-    tle_assets = os.path.join(PROJECT_DIR, "assets")
 
     # Command arguments for PyInstaller
     cmd = [
@@ -47,6 +45,8 @@ def build_portable_package(single_file: bool = False):
         f"--add-data={PROJECT_DIR}/cygwin1.dll;.",
         f"--add-data={PROJECT_DIR}/assets;assets",
         f"--add-data={PROJECT_DIR}/GUIDE_UTILISATEUR.md;.",
+        f"--add-data={PROJECT_DIR}/USER_GUIDE.md;.",
+        f"--add-data={PROJECT_DIR}/USER_GUIDE_JA.md;.",
         f"--add-data={PROJECT_DIR}/README.md;.",
     ]
 
