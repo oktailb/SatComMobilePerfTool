@@ -78,7 +78,7 @@ class NetworkBenchmarkEngine:
         self._test_running = False
         self.use_pure_python_fallback = False
 
-    def start_local_server(self, port: int = 5201) -> bool:
+    def start_local_server(self, port: int = 5201) -> tuple[bool, str]:
         """Starts an embedded background iperf3 server for local test validation."""
         self.stop_local_server()
         try:
@@ -89,9 +89,14 @@ class NetworkBenchmarkEngine:
                 stderr=subprocess.DEVNULL,
                 creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0
             )
-            return True
-        except Exception:
-            return False
+            time.sleep(0.1)
+            if self._server_proc.poll() is not None:
+                rc = self._server_proc.returncode
+                self._server_proc = None
+                return False, f"iperf3 server exited immediately (port {port} busy? code: {rc})"
+            return True, f"Local iperf3 server started on port {port}"
+        except Exception as e:
+            return False, f"Failed to start local iperf3 server: {e}"
 
     def stop_local_server(self):
         """Stops embedded background iperf3 server."""
@@ -175,18 +180,24 @@ class NetworkBenchmarkEngine:
                 match = ping_regex.search(output)
                 
                 with self._lock:
-                    if match:
-                        rtt = float(match.group(1))
-                        self.current_metric.rtt_ms = rtt
-                        self.current_metric.packet_loss_pct = 0.0
+                    if not self._test_running:
+                        if match:
+                            rtt = float(match.group(1))
+                            self.current_metric.rtt_ms = rtt
+                            self.current_metric.packet_loss_pct = 0.0
+                        else:
+                            self.current_metric.rtt_ms = -1.0
+                            self.current_metric.packet_loss_pct = 100.0
                     else:
-                        self.current_metric.rtt_ms = -1.0
-                        self.current_metric.packet_loss_pct = 100.0
+                        # During active benchmark, only update RTT from ping if successful (iperf3 has loss priority)
+                        if match:
+                            self.current_metric.rtt_ms = float(match.group(1))
 
             except Exception:
                 with self._lock:
-                    self.current_metric.rtt_ms = -1.0
-                    self.current_metric.packet_loss_pct = 100.0
+                    if not self._test_running:
+                        self.current_metric.rtt_ms = -1.0
+                        self.current_metric.packet_loss_pct = 100.0
 
             self._emit_metric()
             elapsed = time.time() - t_start
@@ -232,10 +243,10 @@ class NetworkBenchmarkEngine:
             except Exception:
                 pass
 
-    def probe_server(self, server: str, port: int = 5201, timeout_sec: float = 2.5) -> tuple[bool, str]:
-        """Checks if target iperf3 server is reachable and accepting connections."""
+    def probe_server(self, server: str, port: int = 5201, timeout_sec: float = 2.0) -> tuple[bool, str]:
+        """Checks if target iperf3 server is reachable via TCP without occupying the iperf session slot."""
         host, p = parse_host_port(server, port)
-        # 1. Fast TCP connectivity check
+        # Fast non-invasive TCP connectivity check (zero iperf3 session locking)
         s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         s.settimeout(timeout_sec)
         try:
@@ -245,41 +256,13 @@ class NetworkBenchmarkEngine:
                 s.bind((active_bind, 0))
             s.connect((host, p))
             s.close()
+            return True, f"Server {host}:{p} is reachable"
         except socket.timeout:
             return False, f"TCP connection to {host}:{p} timed out (Unreachable/Firewall)"
         except ConnectionRefusedError:
-            return False, f"Connection refused by {host}:{p} (iperf3 daemon not running)"
+            return False, f"Connection refused by {host}:{p} (iperf3 daemon not running on port {p})"
         except Exception as e:
             return False, str(e)
-
-        # 2. iperf3 protocol handshake test (checks if server is busy or accepting connections)
-        if os.path.exists(self.iperf_path):
-            try:
-                cmd = [
-                    self.iperf_path, "-c", host, "-p", str(p),
-                    "-t", "1", "-b", "50K",
-                    "--forceflush", "--connect-timeout", "2000"
-                ]
-                res = subprocess.run(
-                    cmd,
-                    capture_output=True,
-                    text=True,
-                    timeout=timeout_sec + 1.0,
-                    creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0
-                )
-                combined = (res.stdout + " " + res.stderr).lower()
-                if "busy" in combined:
-                    return False, f"Server {host}:{p} is BUSY running another test (Try later or use Local Server)"
-                if "unable to connect" in combined or "timed out" in combined:
-                    return False, f"Server {host}:{p} accepted TCP but rejected iperf3 control handshake"
-                if res.returncode == 0 or "bits/sec" in combined:
-                    return True, f"Server {host}:{p} is online and ready for benchmark"
-            except subprocess.TimeoutExpired:
-                return False, f"iperf3 control handshake to {host}:{p} timed out (Server unresponsive)"
-            except Exception:
-                pass
-
-        return True, f"Server {host}:{p} is reachable"
 
     def set_ping_target(self, target: str):
         """Dynamically updates ICMP ping target to match current benchmark server."""
@@ -434,7 +417,10 @@ class NetworkBenchmarkEngine:
                 if l_str.startswith("{") and l_str.endswith("}"):
                     try:
                         obj = json.loads(l_str)
-                        if obj.get("error"):
+                        if obj.get("event") == "error":
+                            has_error = True
+                            error_msg = str(obj.get("data", "iperf3 error"))
+                        elif obj.get("error"):
                             has_error = True
                             error_msg = str(obj["error"])
                         elif obj.get("event") == "interval":

@@ -727,24 +727,49 @@ HTML_MOBILE_SENSOR_APP = """<!DOCTYPE html>
                 }).catch(e => console.warn(e));
             }
 
-            // Geolocation (High Accuracy)
+            // Geolocation (Fast coarse fix + continuous high-accuracy tracking)
             if ('geolocation' in navigator) {
                 try {
-                    navigator.geolocation.watchPosition((pos) => {
-                        lat = pos.coords.latitude;
-                        lon = pos.coords.longitude;
-                        alt = pos.coords.altitude || 0;
-                        if (pos.coords.heading !== null && !isNaN(pos.coords.heading) && pos.coords.heading >= 0) {
-                            if (activeSensorMode === null || hdg === 0) hdg = pos.coords.heading;
+                    // 1. Immediate fast coarse fix (network / Wi-Fi / cell tower)
+                    navigator.geolocation.getCurrentPosition((pos) => {
+                        if (pos && pos.coords) {
+                            lat = pos.coords.latitude;
+                            lon = pos.coords.longitude;
+                            if (pos.coords.altitude !== null && !isNaN(pos.coords.altitude)) alt = pos.coords.altitude;
+                            document.getElementById('valLat').textContent = lat.toFixed(5) + '°';
+                            document.getElementById('valLon').textContent = lon.toFixed(5) + '°';
+                            document.getElementById('valAlt').textContent = (alt !== null ? alt.toFixed(1) + ' m' : '0.0 m');
+                            updateUI();
                         }
-                        document.getElementById('valLat').textContent = lat.toFixed(5) + '°';
-                        document.getElementById('valLon').textContent = lon.toFixed(5) + '°';
-                        document.getElementById('valAlt').textContent = (alt ? alt.toFixed(1) + ' m' : '0.0 m');
-                        updateUI();
                     }, (err) => {
-                        document.getElementById('valLat').textContent = 'GPS Restricted by Browser';
-                    }, { enableHighAccuracy: true, maximumAge: 1000, timeout: 5000 });
-                } catch (e) {}
+                        console.warn('Fast GPS err:', err);
+                    }, { enableHighAccuracy: false, maximumAge: 60000, timeout: 10000 });
+
+                    // 2. Continuous precision satellite tracking
+                    navigator.geolocation.watchPosition((pos) => {
+                        if (pos && pos.coords) {
+                            lat = pos.coords.latitude;
+                            lon = pos.coords.longitude;
+                            if (pos.coords.altitude !== null && !isNaN(pos.coords.altitude)) alt = pos.coords.altitude;
+                            if (pos.coords.heading !== null && !isNaN(pos.coords.heading) && pos.coords.heading >= 0) {
+                                if (activeSensorMode === null || hdg === 0) hdg = pos.coords.heading;
+                            }
+                            document.getElementById('valLat').textContent = lat.toFixed(5) + '°';
+                            document.getElementById('valLon').textContent = lon.toFixed(5) + '°';
+                            document.getElementById('valAlt').textContent = (alt !== null ? alt.toFixed(1) + ' m' : '0.0 m');
+                            updateUI();
+                        }
+                    }, (err) => {
+                        console.warn('High precision GPS err:', err);
+                        if (lat === null) {
+                            if (err.code === 1) document.getElementById('valLat').textContent = 'Permission Denied';
+                            else if (err.code === 2) document.getElementById('valLat').textContent = 'Position Unavailable';
+                            else if (err.code === 3) document.getElementById('valLat').textContent = 'GPS Acquiring Fix...';
+                        }
+                    }, { enableHighAccuracy: true, maximumAge: 5000, timeout: 30000 });
+                } catch (e) {
+                    console.warn('Geolocation exception:', e);
+                }
             }
 
             isStreaming = true;
@@ -1089,26 +1114,67 @@ class MobileTelemetryReceiver:
         self.packet_count += 1
         self._last_packet_time = time.time()
 
-        raw_hdg = float(data.get("heading", data.get("yaw", 0.0)))
-        raw_pitch = float(data.get("pitch", 0.0))
-        raw_roll = float(data.get("roll", 0.0))
-
-        # Apply Tare calibration offsets
-        corr_hdg = (raw_hdg - self.offset_heading) % 360.0
-        corr_pitch = raw_pitch - self.offset_pitch
-        corr_roll = raw_roll - self.offset_roll
-
-        # Apply Attitude Anti-Jitter Smoothing Filter
-        smooth_hdg, smooth_pitch, smooth_roll = self.smoother.filter(corr_hdg, corr_pitch, corr_roll)
+        raw_hdg = data.get("heading", data.get("yaw"))
+        raw_pitch = data.get("pitch")
+        raw_roll = data.get("roll")
 
         lat = data.get("lat", data.get("latitude"))
         lon = data.get("lon", data.get("longitude"))
         alt = data.get("alt", data.get("alt_m", data.get("altitude")))
 
+        # Support Sensor Logger array payload: [{"name": "location", "values": {...}}, ...]
+        if "payload" in data and isinstance(data["payload"], list):
+            for item in data["payload"]:
+                if isinstance(item, dict):
+                    vals = item.get("values", {})
+                    name = str(item.get("name", "")).lower()
+                    if any(k in name for k in ("location", "gps")):
+                        if lat is None: lat = vals.get("latitude", vals.get("lat"))
+                        if lon is None: lon = vals.get("longitude", vals.get("lon"))
+                        if alt is None: alt = vals.get("altitude", vals.get("alt"))
+                    elif any(k in name for k in ("orientation", "attitude")):
+                        if raw_hdg is None: raw_hdg = vals.get("yaw", vals.get("heading"))
+                        if raw_pitch is None: raw_pitch = vals.get("pitch")
+                        if raw_roll is None: raw_roll = vals.get("roll")
+
+        # Support nested "values" dict (Sensor Logger / HyperIMU)
+        elif "values" in data and isinstance(data["values"], dict):
+            vals = data["values"]
+            name = str(data.get("name", "")).lower()
+            if any(k in name for k in ("location", "gps")):
+                if lat is None: lat = vals.get("latitude", vals.get("lat"))
+                if lon is None: lon = vals.get("longitude", vals.get("lon"))
+                if alt is None: alt = vals.get("altitude", vals.get("alt"))
+            elif any(k in name for k in ("orientation", "attitude")):
+                if raw_hdg is None: raw_hdg = vals.get("yaw", vals.get("heading"))
+                if raw_pitch is None: raw_pitch = vals.get("pitch")
+                if raw_roll is None: raw_roll = vals.get("roll")
+            else:
+                if lat is None: lat = vals.get("latitude", vals.get("lat"))
+                if lon is None: lon = vals.get("longitude", vals.get("lon"))
+                if alt is None: alt = vals.get("altitude", vals.get("alt"))
+                if raw_hdg is None: raw_hdg = vals.get("yaw", vals.get("heading"))
+                if raw_pitch is None: raw_pitch = vals.get("pitch")
+                if raw_roll is None: raw_roll = vals.get("roll")
+
         current_state = self.telemetry_mgr.get_state()
-        new_lat = float(lat) if (lat is not None and lat != "" and lat != "--") else current_state.lat
-        new_lon = float(lon) if (lon is not None and lon != "" and lon != "--") else current_state.lon
-        new_alt = float(alt) if (alt is not None and alt != "" and alt != "--") else current_state.alt_m
+
+        # Safely convert attitude floats
+        f_hdg = float(raw_hdg) if raw_hdg is not None else current_state.heading_deg
+        f_pitch = float(raw_pitch) if raw_pitch is not None else current_state.pitch_deg
+        f_roll = float(raw_roll) if raw_roll is not None else current_state.roll_deg
+
+        # Apply Tare calibration offsets
+        corr_hdg = (f_hdg - self.offset_heading) % 360.0
+        corr_pitch = f_pitch - self.offset_pitch
+        corr_roll = f_roll - self.offset_roll
+
+        # Apply Attitude Anti-Jitter Smoothing Filter
+        smooth_hdg, smooth_pitch, smooth_roll = self.smoother.filter(corr_hdg, corr_pitch, corr_roll)
+
+        new_lat = float(lat) if (lat is not None and str(lat).strip() not in ("", "--", "None", "null")) else current_state.lat
+        new_lon = float(lon) if (lon is not None and str(lon).strip() not in ("", "--", "None", "null")) else current_state.lon
+        new_alt = float(alt) if (alt is not None and str(alt).strip() not in ("", "--", "None", "null")) else current_state.alt_m
 
         self.telemetry_mgr.update_manual(
             heading=smooth_hdg,
@@ -1119,19 +1185,70 @@ class MobileTelemetryReceiver:
             alt_m=new_alt
         )
 
+    def _parse_nmea_sentence(self, line: str) -> Optional[dict]:
+        """Parses standard GPS NMEA sentences ($GPGGA, $GNGGA, $GPRMC, $GNRMC)."""
+        parts = line.strip().split("*")[0].split(",")
+        if len(parts) < 6:
+            return None
+        sentence = parts[0].upper()
+        res = {}
+        try:
+            if sentence.endswith("GGA") and len(parts) >= 10:
+                raw_lat, lat_dir = parts[2], parts[3].upper()
+                raw_lon, lon_dir = parts[4], parts[5].upper()
+                alt_str = parts[9]
+                if raw_lat and len(raw_lat) >= 4 and lat_dir in ("N", "S"):
+                    deg = float(raw_lat[:2])
+                    minutes = float(raw_lat[2:])
+                    res["lat"] = (deg + minutes / 60.0) * (-1 if lat_dir == "S" else 1)
+                if raw_lon and len(raw_lon) >= 5 and lon_dir in ("E", "W"):
+                    deg = float(raw_lon[:3])
+                    minutes = float(raw_lon[3:])
+                    res["lon"] = (deg + minutes / 60.0) * (-1 if lon_dir == "W" else 1)
+                if alt_str:
+                    res["alt"] = float(alt_str)
+                return res if "lat" in res else None
+
+            elif sentence.endswith("RMC") and len(parts) >= 9:
+                if parts[2].upper() == "A":  # Status Active
+                    raw_lat, lat_dir = parts[3], parts[4].upper()
+                    raw_lon, lon_dir = parts[5], parts[6].upper()
+                    track_str = parts[8]
+                    if raw_lat and len(raw_lat) >= 4 and lat_dir in ("N", "S"):
+                        deg = float(raw_lat[:2])
+                        minutes = float(raw_lat[2:])
+                        res["lat"] = (deg + minutes / 60.0) * (-1 if lat_dir == "S" else 1)
+                    if raw_lon and len(raw_lon) >= 5 and lon_dir in ("E", "W"):
+                        deg = float(raw_lon[:3])
+                        minutes = float(raw_lon[3:])
+                        res["lon"] = (deg + minutes / 60.0) * (-1 if lon_dir == "W" else 1)
+                    if track_str:
+                        res["heading"] = float(track_str)
+                    return res if "lat" in res else None
+        except Exception:
+            return None
+        return None
+
     def _parse_raw_telemetry(self, raw_str: str):
         if not raw_str:
             return
 
-        if raw_str.startswith("{") and raw_str.endswith("}"):
+        s_clean = raw_str.strip()
+        if s_clean.startswith("$GP") or s_clean.startswith("$GN"):
+            nmea_d = self._parse_nmea_sentence(s_clean)
+            if nmea_d:
+                self._handle_parsed_dict(nmea_d)
+                return
+
+        if s_clean.startswith("{") and s_clean.endswith("}"):
             try:
-                data = json.loads(raw_str)
+                data = json.loads(s_clean)
                 self._handle_parsed_dict(data)
                 return
             except Exception:
                 pass
 
-        parts = [p.strip() for p in raw_str.replace(";", ",").split(",")]
+        parts = [p.strip() for p in s_clean.replace(";", ",").split(",")]
         if len(parts) >= 3:
             try:
                 d = {

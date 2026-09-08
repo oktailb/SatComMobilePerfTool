@@ -198,3 +198,18 @@ class AttitudeControlWidget(QWidget):
             self.spin_alt.blockSignals(True)
             self.spin_alt.setValue(state.alt_m)
             self.spin_alt.blockSignals(False)
+
+        # Update Site Preset selector to reflect live mobile GPS if coordinates diverge from preset
+        cur_site = self.combo_site.currentText()
+        preset_coords = AIRBUS_HELICOPTERS_SITES.get(cur_site)
+        if preset_coords:
+            p_lat, p_lon, _ = preset_coords
+            if abs(state.lat - p_lat) > 0.002 or abs(state.lon - p_lon) > 0.002:
+                live_label = "📱 Smartphone GPS (Live)"
+                idx = self.combo_site.findText(live_label)
+                if idx < 0:
+                    self.combo_site.addItem(live_label)
+                    idx = self.combo_site.count() - 1
+                self.combo_site.blockSignals(True)
+                self.combo_site.setCurrentIndex(idx)
+                self.combo_site.blockSignals(False)

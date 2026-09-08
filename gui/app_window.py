@@ -5,6 +5,7 @@ Supports live dynamic i18n (EN default, FR, JA), Day/Night Mode, and multiple ex
 """
 
 import time
+import math
 import threading
 from PySide6.QtWidgets import (
     QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QSplitter,
@@ -290,6 +291,10 @@ class HelicopterSatComBenchWindow(QMainWindow):
 
         h_layout.addStretch()
 
+        self.badge_gps = QLabel("📍 GPS: 43.4367°N, 005.2150°E | 30m")
+        self.badge_gps.setStyleSheet("background: #1e293b; padding: 3px 8px; border-radius: 4px; color: #38bdf8; font-weight: bold; font-size: 11px;")
+        h_layout.addWidget(self.badge_gps)
+
         self.badge_hdg = QLabel("HDG: 000°")
         self.badge_hdg.setStyleSheet("background: #1e293b; padding: 3px 8px; border-radius: 4px; color: #f8fafc; font-weight: bold; font-size: 11px;")
         h_layout.addWidget(self.badge_hdg)
@@ -393,12 +398,18 @@ class HelicopterSatComBenchWindow(QMainWindow):
             self.btn_theme_toggle.setText(t("theme_day"))
             self.header.setStyleSheet("background-color: #0f172a; border-radius: 6px; padding: 4px;")
             self.title_lbl.setStyleSheet("color: #38bdf8;")
+            self.badge_gps.setStyleSheet("background: #1e293b; padding: 3px 8px; border-radius: 4px; color: #38bdf8; font-weight: bold; font-size: 11px;")
+            self.badge_hdg.setStyleSheet("background: #1e293b; padding: 3px 8px; border-radius: 4px; color: #f8fafc; font-weight: bold; font-size: 11px;")
+            self.badge_pitch_roll.setStyleSheet("background: #1e293b; padding: 3px 8px; border-radius: 4px; color: #f8fafc; font-size: 11px;")
             self.console_log.setStyleSheet("background-color: #020617; color: #38bdf8; font-family: Consolas; font-size: 11px;")
         else:
             self.setStyleSheet(DAY_STYLESHEET)
             self.btn_theme_toggle.setText(t("theme_night"))
             self.header.setStyleSheet("background-color: #ffffff; border: 1px solid #cbd5e1; border-radius: 6px; padding: 4px;")
             self.title_lbl.setStyleSheet("color: #0284c7;")
+            self.badge_gps.setStyleSheet("background: #f1f5f9; border: 1px solid #cbd5e1; padding: 3px 8px; border-radius: 4px; color: #0284c7; font-weight: bold; font-size: 11px;")
+            self.badge_hdg.setStyleSheet("background: #f1f5f9; border: 1px solid #cbd5e1; padding: 3px 8px; border-radius: 4px; color: #0f172a; font-weight: bold; font-size: 11px;")
+            self.badge_pitch_roll.setStyleSheet("background: #f1f5f9; border: 1px solid #cbd5e1; padding: 3px 8px; border-radius: 4px; color: #0f172a; font-size: 11px;")
             self.console_log.setStyleSheet("background-color: #ffffff; color: #0369a1; border: 1px solid #cbd5e1; font-family: Consolas; font-size: 11px;")
 
         self.radar_widget.set_theme(is_dark)
@@ -472,12 +483,21 @@ class HelicopterSatComBenchWindow(QMainWindow):
 
         sats = self._cached_satellites
 
-        # 1. Update Radar
-        self.radar_widget.update_data(sats, att.heading_deg, att.pitch_deg, att.roll_deg)
+        # 1. Update Radar with attitude and live GPS coordinates
+        self.radar_widget.update_data(sats, att.heading_deg, att.pitch_deg, att.roll_deg, att.lat, att.lon, att.alt_m)
 
         # 2. Update Header Badges
+        lat_dir = "N" if att.lat >= 0 else "S"
+        lon_dir = "E" if att.lon >= 0 else "W"
+        self.badge_gps.setText(f"📍 GPS: {abs(att.lat):.4f}°{lat_dir}, {abs(att.lon):.4f}°{lon_dir} | {int(att.alt_m)}m")
         self.badge_hdg.setText(f"{t('hdg_label')}: {int(att.heading_deg):03d}°")
         self.badge_pitch_roll.setText(t("pitch_roll_label", pitch=att.pitch_deg, roll=att.roll_deg))
+
+        # Check for significant GPS displacement (> ~200m) to trigger immediate satellite recalculation
+        if not hasattr(self, "_last_calc_lat") or math.hypot(att.lat - self._last_calc_lat, att.lon - self._last_calc_lon) > 0.002:
+            self._last_calc_lat = att.lat
+            self._last_calc_lon = att.lon
+            self._update_satellite_positions()
 
         primary_sat = sats[0] if sats else None
         if primary_sat:
@@ -545,7 +565,12 @@ class HelicopterSatComBenchWindow(QMainWindow):
     def _on_local_server_toggled(self, enabled: bool):
         checker = get_server_health_checker()
         if enabled:
-            ok, msg = self.net_engine.start_local_server(port=5201)
+            res = self.net_engine.start_local_server(port=5201)
+            if isinstance(res, tuple):
+                ok, msg = res
+            else:
+                ok = bool(res)
+                msg = "Local iperf3 server started on port 5201" if ok else "Failed to start local iperf3 server"
             if ok:
                 self._log(f"🖥️ {msg}")
                 self._show_status(msg, 5000)
@@ -637,41 +662,67 @@ class HelicopterSatComBenchWindow(QMainWindow):
         ]
 
         any_failed = False
+        max_retries = 2  # Allows up to 2 retries (3 attempts total per phase)
         for proto, direction, label in steps:
             if not self._suite_running:
                 break
-            self._log(f"Suite Phase: {label} starting...")
             self._set_stepper(label, alert_type="active")
-            completed_event = threading.Event()
+
+            def _execute_phase():
+                completed_event = threading.Event()
+                res = {}
+
+                def _done(summary):
+                    nonlocal res
+                    res = summary
+                    self.recorder.set_last_iperf_summary(summary)
+                    completed_event.set()
+
+                self.net_engine.start_iperf_test(
+                    server=server,
+                    protocol=proto,
+                    direction=direction,
+                    bandwidth=bw,
+                    duration=dur_each,
+                    on_complete=_done
+                )
+                completed_event.wait(timeout=dur_each + 8)
+                return res
+
             phase_res = {}
+            for attempt in range(1, max_retries + 2):
+                if not self._suite_running:
+                    break
+                if attempt == 1:
+                    self._log(f"Suite Phase: {label} starting...")
+                else:
+                    self._log(f"🔄 Phase {label} : nouvelle tentative ({attempt}/{max_retries + 1})...")
 
-            def _done(summary):
-                nonlocal phase_res
-                phase_res = summary
-                self.recorder.set_last_iperf_summary(summary)
-                completed_event.set()
+                phase_res = _execute_phase()
+                if phase_res.get("success", True):
+                    if attempt > 1:
+                        self._log(f"✅ Phase {label} Completed (réussie à la tentative {attempt}/{max_retries + 1}).")
+                    else:
+                        self._log(f"✅ Phase {label} Completed.")
+                    break
+                else:
+                    err = phase_res.get("error", "Connection error")
+                    if attempt <= max_retries and self._suite_running:
+                        self._log(f"⚠️ Phase {label} échouée ({err}). Pause 3s et relance ({attempt}/{max_retries} retries restants)...")
+                        time.sleep(3.0)
+                    else:
+                        any_failed = True
+                        self._log(f"❌ Phase {label} Failed après {attempt} tentative(s): {err}")
+                        self._log(f"ℹ️ Poursuite de la suite vers la phase suivante...")
 
-            self.net_engine.start_iperf_test(
-                server=server,
-                protocol=proto,
-                direction=direction,
-                bandwidth=bw,
-                duration=dur_each,
-                on_complete=_done
-            )
-            completed_event.wait(timeout=dur_each + 5)
-            if not phase_res.get("success", True):
-                any_failed = True
-                err = phase_res.get("error", "Connection error")
-                self._log(f"❌ Phase {label} Failed: {err}")
-            else:
-                self._log(f"✅ Phase {label} Completed.")
-            time.sleep(1.0)
+            # Cooldown between phases (3.0s) to allow remote iperf3 server socket cleanup
+            if self._suite_running:
+                time.sleep(3.0)
 
         self._suite_running = False
         self._set_test_running(False)
         if any_failed:
-            self._set_stepper("⚠️ Suite finished with errors (check log)", alert_type="warning")
+            self._set_stepper("⚠️ Suite finished with some phase errors (check log)", alert_type="warning")
         else:
             self._set_stepper(t("fte_stepper_idle"))
 
@@ -751,11 +802,19 @@ class HelicopterSatComBenchWindow(QMainWindow):
             checker.set_status_by_address(server_target, state="online", message="Test completed successfully")
         else:
             err = summary.get("error", "iperf3 connection failed")
-            self._set_stepper(f"⚠️ Test Error: {err}", alert_type="warning")
-            self._log(f"❌ Test Failed: {err}")
             if "busy" in err.lower():
-                checker.set_status_by_address(server_target, state="busy", message=err)
+                diag = f"Serveur iperf3 distant occupé. Les serveurs publics sont mono-client (1 seul test mondial à la fois). Réessayez dans 30s ou activez 'Serveur local iperf3 (127.0.0.1)'."
+                self._set_stepper("⚠️ Serveur distant occupé", alert_type="warning")
+                self._log(f"⚠️ {diag}")
+                checker.set_status_by_address(server_target, state="busy", message="Serveur distant occupé")
+            elif "timed out" in err.lower() or "unable to connect" in err.lower():
+                diag = f"Connexion impossible au serveur {server_target} (délai dépassé ou port 5201 filtré par pare-feu / FAI)."
+                self._set_stepper("⚠️ Timeout connexion", alert_type="warning")
+                self._log(f"❌ {diag}")
+                checker.set_status_by_address(server_target, state="offline", message="Timeout / Port 5201 fermé")
             else:
+                self._set_stepper(f"⚠️ Erreur test: {err}", alert_type="warning")
+                self._log(f"❌ Test Failed: {err}")
                 checker.set_status_by_address(server_target, state="offline", message=err)
 
     def _on_constellation_changed(self, name: str, force_download: bool):

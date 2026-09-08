@@ -28,6 +28,9 @@ class RadarCanvas(QWidget):
         self.heading_deg: float = 0.0
         self.pitch_deg: float = 0.0
         self.roll_deg: float = 0.0
+        self.lat: float = 43.4367
+        self.lon: float = 5.2150
+        self.alt_m: float = 30.0
         self.primary_sat_name: str = ""
         self.is_dark_theme = True
 
@@ -35,11 +38,15 @@ class RadarCanvas(QWidget):
         self.is_dark_theme = is_dark
         self.update()
 
-    def update_data(self, satellites: list[dict], heading_deg: float, pitch_deg: float, roll_deg: float):
+    def update_data(self, satellites: list[dict], heading_deg: float, pitch_deg: float, roll_deg: float,
+                    lat: float = None, lon: float = None, alt_m: float = None):
         self.satellites = satellites
         self.heading_deg = heading_deg
         self.pitch_deg = pitch_deg
         self.roll_deg = roll_deg
+        if lat is not None: self.lat = lat
+        if lon is not None: self.lon = lon
+        if alt_m is not None: self.alt_m = alt_m
         if satellites:
             self.primary_sat_name = satellites[0]["name"]
         else:
@@ -251,6 +258,16 @@ class RadarCanvas(QWidget):
         hdg_val_str = f"HDG {int(round(self.heading_deg)) % 360:03d}°"
         painter.drawText(badge_rect, Qt.AlignCenter, hdg_val_str)
 
+        # -------------------------------------------------------------
+        # Live GPS Coordinates Readout on Radar (Glass Cockpit Style)
+        # -------------------------------------------------------------
+        painter.setFont(QFont("Segoe UI", 8))
+        painter.setPen(QColor(148, 163, 184) if self.is_dark_theme else QColor(71, 85, 105))
+        lat_dir = "N" if self.lat >= 0 else "S"
+        lon_dir = "E" if self.lon >= 0 else "W"
+        pos_str = f"📍 {abs(self.lat):.4f}°{lat_dir}  {abs(self.lon):.4f}°{lon_dir}  |  Alt: {int(self.alt_m)}m"
+        painter.drawText(QRectF(6, height - 20, width - 12, 16), Qt.AlignLeft | Qt.AlignVCenter, pos_str)
+
     def _draw_helicopter_icon(self, painter: QPainter, cx: float, cy: float, heading_deg: float):
         painter.save()
         painter.translate(cx, cy)
@@ -423,8 +440,9 @@ class PolarRadarWidget(QWidget):
         self.lbl_roll_title.setText(t("roll_slider").split("(")[0].strip() if "(" in t("roll_slider") else "ROLL")
         self.btn_level.setText("⟲ " + t("btn_reset_attitude").replace("Reset ", "").replace("Remettre à ", ""))
 
-    def update_data(self, satellites: list[dict], heading_deg: float, pitch_deg: float, roll_deg: float):
-        self.canvas.update_data(satellites, heading_deg, pitch_deg, roll_deg)
+    def update_data(self, satellites: list[dict], heading_deg: float, pitch_deg: float, roll_deg: float,
+                    lat: float = None, lon: float = None, alt_m: float = None):
+        self.canvas.update_data(satellites, heading_deg, pitch_deg, roll_deg, lat, lon, alt_m)
 
         if not self.slider_pitch.isSliderDown():
             self.slider_pitch.blockSignals(True)
