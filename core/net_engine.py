@@ -232,9 +232,10 @@ class NetworkBenchmarkEngine:
             except Exception:
                 pass
 
-    def probe_server(self, server: str, port: int = 5201, timeout_sec: float = 2.0) -> tuple[bool, str]:
+    def probe_server(self, server: str, port: int = 5201, timeout_sec: float = 2.5) -> tuple[bool, str]:
         """Checks if target iperf3 server is reachable and accepting connections."""
         host, p = parse_host_port(server, port)
+        # 1. Fast TCP connectivity check
         s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         s.settimeout(timeout_sec)
         try:
@@ -243,20 +244,42 @@ class NetworkBenchmarkEngine:
             if active_bind:
                 s.bind((active_bind, 0))
             s.connect((host, p))
-            return True, f"Server {host}:{p} is reachable and listening"
+            s.close()
         except socket.timeout:
-            return False, f"Connection to {host}:{p} timed out (Unreachable/Firewall)"
+            return False, f"TCP connection to {host}:{p} timed out (Unreachable/Firewall)"
         except ConnectionRefusedError:
             return False, f"Connection refused by {host}:{p} (iperf3 daemon not running)"
-        except ConnectionResetError:
-            return False, f"Connection reset by peer {host}:{p}"
         except Exception as e:
             return False, str(e)
-        finally:
+
+        # 2. iperf3 protocol handshake test (checks if server is busy or accepting connections)
+        if os.path.exists(self.iperf_path):
             try:
-                s.close()
+                cmd = [
+                    self.iperf_path, "-c", host, "-p", str(p),
+                    "-t", "1", "-b", "50K",
+                    "--forceflush", "--connect-timeout", "2000"
+                ]
+                res = subprocess.run(
+                    cmd,
+                    capture_output=True,
+                    text=True,
+                    timeout=timeout_sec + 1.0,
+                    creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0
+                )
+                combined = (res.stdout + " " + res.stderr).lower()
+                if "busy" in combined:
+                    return False, f"Server {host}:{p} is BUSY running another test (Try later or use Local Server)"
+                if "unable to connect" in combined or "timed out" in combined:
+                    return False, f"Server {host}:{p} accepted TCP but rejected iperf3 control handshake"
+                if res.returncode == 0 or "bits/sec" in combined:
+                    return True, f"Server {host}:{p} is online and ready for benchmark"
+            except subprocess.TimeoutExpired:
+                return False, f"iperf3 control handshake to {host}:{p} timed out (Server unresponsive)"
             except Exception:
                 pass
+
+        return True, f"Server {host}:{p} is reachable"
 
     def set_ping_target(self, target: str):
         """Dynamically updates ICMP ping target to match current benchmark server."""
@@ -365,7 +388,13 @@ class NetworkBenchmarkEngine:
             active_bind = self.bind_ip
 
         host, port = parse_host_port(server, 5201)
-        args = [self.iperf_path, "-c", host, "-p", str(port), "-t", str(duration), "-i", "1", "-b", bandwidth]
+        args = [
+            self.iperf_path, "-c", host, "-p", str(port),
+            "-t", str(duration), "-i", "1", "-b", bandwidth,
+            "--forceflush",
+            "--connect-timeout", "3000",
+            "--json-stream"
+        ]
         if active_bind:
             args.extend(["-B", active_bind])
         if protocol.upper() == "UDP":
@@ -373,13 +402,16 @@ class NetworkBenchmarkEngine:
         if direction.upper() == "DOWNLOAD":
             args.append("-R")
 
-        # Multi-unit bandwidth regex (Gbits/sec, Mbits/sec, Kbits/sec, bits/sec)
+        # Multi-unit bandwidth regex fallback (Gbits/sec, Mbits/sec, Kbits/sec, bits/sec)
         bw_regex = re.compile(r"([0-9\.]+)\s+([KMGT]?bits/sec)", re.IGNORECASE)
         retrans_regex = re.compile(r"([KMGT]?bits/sec)\s+(\d+)", re.IGNORECASE)
         udp_loss_regex = re.compile(r"(\d+)/(\d+)\s+\(([0-9\.]+)%\)", re.IGNORECASE)
         jitter_regex = re.compile(r"([0-9\.]+)\s+ms", re.IGNORECASE)
 
         full_stdout = []
+        has_error = False
+        error_msg = ""
+
         try:
             self._iperf_proc = subprocess.Popen(
                 args,
@@ -394,48 +426,92 @@ class NetworkBenchmarkEngine:
                 if not self._test_running:
                     break
                 full_stdout.append(line)
-                
-                bw_match = bw_regex.search(line)
-                retrans_match = retrans_regex.search(line)
-                loss_match = udp_loss_regex.search(line)
-                jit_match = jitter_regex.search(line)
+                l_str = line.strip()
+                if not l_str:
+                    continue
 
-                with self._lock:
-                    if bw_match:
-                        val = float(bw_match.group(1))
-                        unit = bw_match.group(2).lower()
-                        if "g" in unit:
-                            mbps = val * 1000.0
-                        elif "k" in unit:
-                            mbps = val / 1000.0
-                        elif "m" in unit:
-                            mbps = val
-                        else:
-                            mbps = val / 1e6
-                        self.current_metric.throughput_mbps = round(mbps, 2)
+                # 1. High-precision real-time JSON stream parsing
+                if l_str.startswith("{") and l_str.endswith("}"):
+                    try:
+                        obj = json.loads(l_str)
+                        if obj.get("error"):
+                            has_error = True
+                            error_msg = str(obj["error"])
+                        elif obj.get("event") == "interval":
+                            s_data = obj.get("data", {}).get("sum", {})
+                            bps = s_data.get("bits_per_second", 0.0)
+                            retrans = s_data.get("retransmits", 0)
+                            jitter = s_data.get("jitter_ms", 0.0)
+                            loss = s_data.get("lost_percent", 0.0)
+                            with self._lock:
+                                self.current_metric.throughput_mbps = round(bps / 1e6, 2)
+                                self.current_metric.retransmissions = int(retrans)
+                                self.current_metric.jitter_ms = round(float(jitter), 2)
+                                self.current_metric.packet_loss_pct = round(float(loss), 2)
+                            self._emit_metric()
+                        elif obj.get("event") == "end":
+                            e_data = obj.get("data", {})
+                            sum_rec = e_data.get("sum_received", {}) or e_data.get("sum", {})
+                            if sum_rec:
+                                jitter = sum_rec.get("jitter_ms")
+                                loss = sum_rec.get("lost_percent")
+                                with self._lock:
+                                    if jitter is not None:
+                                        self.current_metric.jitter_ms = round(float(jitter), 2)
+                                    if loss is not None:
+                                        self.current_metric.packet_loss_pct = round(float(loss), 2)
+                                self._emit_metric()
+                    except Exception:
+                        pass
+                else:
+                    # 2. Text line regex parsing fallback
+                    if any(kw in l_str.lower() for kw in ("error", "busy", "failed", "refused", "unable", "timed out")):
+                        has_error = True
+                        if not error_msg:
+                            error_msg = l_str
 
-                    if retrans_match:
-                        self.current_metric.retransmissions = int(retrans_match.group(2))
-                    if loss_match:
-                        self.current_metric.packet_loss_pct = float(loss_match.group(3))
-                    if jit_match:
-                        self.current_metric.jitter_ms = float(jit_match.group(1))
-                
-                self._emit_metric()
+                    bw_match = bw_regex.search(line)
+                    retrans_match = retrans_regex.search(line)
+                    loss_match = udp_loss_regex.search(line)
+                    jit_match = jitter_regex.search(line)
+
+                    with self._lock:
+                        if bw_match:
+                            val = float(bw_match.group(1))
+                            unit = bw_match.group(2).lower()
+                            if "g" in unit:
+                                mbps = val * 1000.0
+                            elif "k" in unit:
+                                mbps = val / 1000.0
+                            elif "m" in unit:
+                                mbps = val
+                            else:
+                                mbps = val / 1e6
+                            self.current_metric.throughput_mbps = round(mbps, 2)
+
+                        if retrans_match:
+                            self.current_metric.retransmissions = int(retrans_match.group(2))
+                        if loss_match:
+                            self.current_metric.packet_loss_pct = float(loss_match.group(3))
+                        if jit_match:
+                            self.current_metric.jitter_ms = float(jit_match.group(1))
+                    
+                    self._emit_metric()
 
             self._iperf_proc.wait()
 
         except Exception as e:
             full_stdout.append(f"Error: {e}")
+            has_error = True
+            error_msg = str(e)
 
         # Check return code and detect explicit error messages
         ret_code = self._iperf_proc.poll() if self._iperf_proc else 0
         raw_text = "".join(full_stdout)
-        has_error = (ret_code != 0) or ("error" in raw_text.lower()) or ("unable to connect" in raw_text.lower())
-        error_msg = ""
-        if has_error:
+        if ret_code != 0 and not has_error:
+            has_error = True
             for l in full_stdout:
-                if any(kw in l.lower() for kw in ("error", "unable", "failed", "refused", "reset")):
+                if any(kw in l.lower() for kw in ("error", "busy", "unable", "failed", "refused", "reset")):
                     error_msg = l.strip()
                     break
             if not error_msg and full_stdout:
