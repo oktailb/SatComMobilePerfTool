@@ -217,8 +217,18 @@ class RadarCanvas(QWidget):
             painter.setFont(QFont("Segoe UI", 7, QFont.Bold if is_primary else QFont.Normal))
             sat_label_color = (QColor(15, 23, 42) if not self.is_dark_theme else QColor(241, 245, 249)) if is_primary else (QColor(71, 85, 105) if not self.is_dark_theme else QColor(203, 213, 225))
             painter.setPen(sat_label_color)
-            lbl = f"{sat['name'].replace('STARLINK-', 'SL-')}\n{el:.0f}°"
-            painter.drawText(QRectF(sx + 8, sy - 10, 80, 24), Qt.AlignLeft | Qt.AlignVCenter, lbl)
+            dist_km = sat.get("distance_km")
+            dist_txt = f" • {int(round(dist_km))}km" if dist_km is not None else ""
+            lbl = f"{sat['name'].replace('STARLINK-', 'SL-')}\n{el:.0f}°{dist_txt}"
+
+            # Smart positioning: flip label to the left side if near right radar boundary to avoid clipping
+            if sx > cx + r_max * 0.65:
+                rect = QRectF(sx - 110, sy - 12, 102, 26)
+                align = Qt.AlignRight | Qt.AlignVCenter
+            else:
+                rect = QRectF(sx + 8, sy - 12, 102, 26)
+                align = Qt.AlignLeft | Qt.AlignVCenter
+            painter.drawText(rect, align, lbl)
 
         # Heading Cursor Bug on Radar Outer Rim
         bug_rad = math.radians(self.heading_deg - 90)
@@ -255,7 +265,7 @@ class RadarCanvas(QWidget):
         painter.setFont(QFont("Segoe UI", 9, QFont.Bold))
         text_hdg_col = QColor(56, 189, 248) if self.is_dark_theme else QColor(2, 132, 199)
         painter.setPen(text_hdg_col)
-        hdg_val_str = f"HDG {int(round(self.heading_deg)) % 360:03d}°"
+        hdg_val_str = f"{t('hdg_label')} {int(round(self.heading_deg)) % 360:03d}°"
         painter.drawText(badge_rect, Qt.AlignCenter, hdg_val_str)
 
         # -------------------------------------------------------------
@@ -265,7 +275,7 @@ class RadarCanvas(QWidget):
         painter.setPen(QColor(148, 163, 184) if self.is_dark_theme else QColor(71, 85, 105))
         lat_dir = "N" if self.lat >= 0 else "S"
         lon_dir = "E" if self.lon >= 0 else "W"
-        pos_str = f"📍 {abs(self.lat):.4f}°{lat_dir}  {abs(self.lon):.4f}°{lon_dir}  |  Alt: {int(self.alt_m)}m"
+        pos_str = f"📍 {abs(self.lat):.4f}°{lat_dir}  {abs(self.lon):.4f}°{lon_dir}  |  {t('radar_alt', alt=int(self.alt_m))}"
         painter.drawText(QRectF(6, height - 20, width - 12, 16), Qt.AlignLeft | Qt.AlignVCenter, pos_str)
 
     def _draw_helicopter_icon(self, painter: QPainter, cx: float, cy: float, heading_deg: float):
@@ -278,7 +288,7 @@ class RadarCanvas(QWidget):
         painter.setBrush(Qt.NoBrush)
         painter.drawEllipse(QPointF(0, 0), 24, 24)
 
-        # Helicopter Fuselage Path (EC135 stylized)
+        # Helicopter Fuselage Path
         path = QPainterPath()
         path.moveTo(0, -18)    # Nose
         path.lineTo(5, -8)     # Cockpit right

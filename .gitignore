@@ -181,3 +181,5 @@ cython_debug/
 .cursorindexingignore
 
 benches
+assets/tiles
+assets/tile_cache

@@ -314,3 +314,78 @@ class SatelliteGeometryEngine:
         # Sort by elevation descending (highest overhead satellite first)
         results.sort(key=lambda s: s["elevation_deg"], reverse=True)
         return results
+
+    def compute_constellation_footprints(self, min_elevation_deg: float = None,
+                                         obs_lat: float = None, obs_lon: float = None) -> list[dict]:
+        """
+        Computes geographic sub-satellite positions, altitude, and theoretical ground
+        coverage footprint circles (radius dynamically varying according to orbital altitude
+        and constellation min elevation mask).
+        """
+        if not self.satellites:
+            return []
+
+        # Default min elevation by constellation if not specified
+        if min_elevation_deg is None:
+            c_name = self.current_constellation.lower()
+            if "iridium" in c_name:
+                min_elevation_deg = 8.2
+            elif "starlink" in c_name:
+                min_elevation_deg = 25.0
+            elif "oneweb" in c_name:
+                min_elevation_deg = 15.0
+            elif "gps" in c_name:
+                min_elevation_deg = 5.0
+            else:
+                min_elevation_deg = 10.0
+
+        t_now = self.ts.now()
+        r_earth_km = 6371.0
+        el_rad = math.radians(min_elevation_deg)
+        cos_el = math.cos(el_rad)
+
+        footprints = []
+        for sat in self.satellites:
+            try:
+                geocentric = sat.at(t_now)
+                sub = geocentric.subpoint()
+                lat_deg = float(sub.latitude.degrees)
+                lon_deg = float(sub.longitude.degrees)
+                alt_km = float(sub.elevation.km)
+
+                # Earth central angle psi (in radians)
+                # ratio = (Re / (Re + h)) * cos(el_min)
+                ratio = (r_earth_km / (r_earth_km + max(10.0, alt_km))) * cos_el
+                ratio = max(-1.0, min(1.0, ratio))
+                psi_rad = math.acos(ratio) - el_rad
+                if psi_rad < 0:
+                    psi_rad = 0.0
+
+                psi_deg = math.degrees(psi_rad)
+                footprint_radius_km = r_earth_km * psi_rad
+
+                # Check if observer is inside footprint
+                covers_observer = False
+                if obs_lat is not None and obs_lon is not None:
+                    # Great-circle angular distance between (obs_lat, obs_lon) and (lat_deg, lon_deg)
+                    phi1 = math.radians(obs_lat)
+                    phi2 = math.radians(lat_deg)
+                    delta_lambda = math.radians(lon_deg - obs_lon)
+                    cos_d = math.sin(phi1)*math.sin(phi2) + math.cos(phi1)*math.cos(phi2)*math.cos(delta_lambda)
+                    central_angle = math.acos(max(-1.0, min(1.0, cos_d)))
+                    covers_observer = (central_angle <= psi_rad)
+
+                footprints.append({
+                    "name": str(sat.name),
+                    "lat": round(lat_deg, 4),
+                    "lon": round(lon_deg, 4),
+                    "alt_km": round(alt_km, 1),
+                    "min_elevation_deg": min_elevation_deg,
+                    "psi_deg": round(psi_deg, 2),
+                    "footprint_radius_km": round(footprint_radius_km, 1),
+                    "covers_observer": covers_observer,
+                })
+            except Exception:
+                continue
+
+        return footprints

@@ -24,6 +24,7 @@ from core.server_presets import get_server_health_checker
 from core.i18n import t, set_language, get_current_language, register_language_listener
 
 from gui.widgets.polar_radar import PolarRadarWidget
+from gui.widgets.footprint_map import FootprintMapWidget
 from gui.widgets.antenna_heatmap import AntennaHeatmapWidget
 from gui.widgets.live_charts import RealtimeChartsWidget
 from gui.widgets.attitude_widget import AttitudeControlWidget
@@ -232,6 +233,7 @@ class HelicopterSatComBenchWindow(QMainWindow):
         self.recorder = SessionRecorder()
 
         self._cached_satellites: list[dict] = []
+        self._cached_footprints: list[dict] = []
         self._suite_running = False
         self._last_orbit_calc_time = 0.0
 
@@ -342,11 +344,14 @@ class HelicopterSatComBenchWindow(QMainWindow):
         self.radar_widget.heading_changed.connect(lambda h: self.telemetry_mgr.update_manual(heading=h))
 
         self.heatmap_widget = AntennaHeatmapWidget()
+        self.map_widget = FootprintMapWidget()
+        self.map_widget.set_perf_test_checker(self.is_benchmarking)
         self.mobile_widget = MobileReceiverWidget(self.mobile_receiver)
 
-        self.tabs_visu.addTab(self.radar_widget, "Radar Skyview (360°)")
-        self.tabs_visu.addTab(self.heatmap_widget, "Antenna Polar Heatmap")
-        self.tabs_visu.addTab(self.mobile_widget, "📱 Smartphone Stream (iOS/Android)")
+        self.tabs_visu.addTab(self.radar_widget, t("tab_radar"))
+        self.tabs_visu.addTab(self.map_widget, t("tab_footprint_map"))
+        self.tabs_visu.addTab(self.heatmap_widget, t("tab_heatmap"))
+        self.tabs_visu.addTab(self.mobile_widget, t("tab_mobile"))
         left_layout.addWidget(self.tabs_visu, stretch=2)
 
         self.attitude_ctrl = AttitudeControlWidget(self.telemetry_mgr)
@@ -413,6 +418,7 @@ class HelicopterSatComBenchWindow(QMainWindow):
             self.console_log.setStyleSheet("background-color: #ffffff; color: #0369a1; border: 1px solid #cbd5e1; font-family: Consolas; font-size: 11px;")
 
         self.radar_widget.set_theme(is_dark)
+        self.map_widget.set_theme(is_dark)
         self.heatmap_widget.set_theme(is_dark)
         self.charts_widget.apply_theme(is_dark)
 
@@ -427,10 +433,12 @@ class HelicopterSatComBenchWindow(QMainWindow):
         self.btn_theme_toggle.setText(t("theme_day") if self.is_dark_theme else t("theme_night"))
 
         self.tabs_visu.setTabText(0, t("tab_radar"))
-        self.tabs_visu.setTabText(1, t("tab_heatmap"))
-        self.tabs_visu.setTabText(2, t("tab_mobile"))
+        self.tabs_visu.setTabText(1, t("tab_footprint_map"))
+        self.tabs_visu.setTabText(2, t("tab_heatmap"))
+        self.tabs_visu.setTabText(3, t("tab_mobile"))
 
         self.radar_widget.retranslate_ui()
+        self.map_widget.retranslate_ui()
         self.attitude_ctrl.retranslate_ui()
         self.charts_widget.retranslate_ui()
         self.ctrl_panel.retranslate_ui()
@@ -465,17 +473,28 @@ class HelicopterSatComBenchWindow(QMainWindow):
             self.status_bar.showMessage(msg)
 
     def _update_satellite_positions(self):
-        att = self.telemetry_mgr.get_state()
-        sats = self.sat_engine.compute_visible_satellites(
-            lat=att.lat,
-            lon=att.lon,
-            alt_m=att.alt_m,
-            heading_deg=att.heading_deg,
-            pitch_deg=att.pitch_deg,
-            roll_deg=att.roll_deg,
-            min_elevation_deg=10.0
-        )
-        self._cached_satellites = sats
+        try:
+            att = self.telemetry_mgr.get_state()
+            sats = self.sat_engine.compute_visible_satellites(
+                lat=att.lat,
+                lon=att.lon,
+                alt_m=att.alt_m,
+                heading_deg=att.heading_deg,
+                pitch_deg=att.pitch_deg,
+                roll_deg=att.roll_deg,
+                min_elevation_deg=10.0
+            )
+            self._cached_satellites = sats
+
+            # Calculate theoretical ground coverage footprints for all satellites
+            footprints = self.sat_engine.compute_constellation_footprints(
+                obs_lat=att.lat,
+                obs_lon=att.lon
+            )
+            self._cached_footprints = footprints
+            self._last_orbit_calc_time = time.time()
+        except Exception:
+            pass
 
     def _on_ui_tick(self):
         att = self.telemetry_mgr.get_state()
@@ -486,7 +505,17 @@ class HelicopterSatComBenchWindow(QMainWindow):
         # 1. Update Radar with attitude and live GPS coordinates
         self.radar_widget.update_data(sats, att.heading_deg, att.pitch_deg, att.roll_deg, att.lat, att.lon, att.alt_m)
 
-        # 2. Update Header Badges
+        # 2. Update 2D Footprint Map with coverage circles and aircraft position
+        self.map_widget.update_data(
+            self._cached_footprints,
+            att.lat,
+            att.lon,
+            att.alt_m,
+            att.heading_deg,
+            self.sat_engine.current_constellation
+        )
+
+        # 3. Update Header Badges
         lat_dir = "N" if att.lat >= 0 else "S"
         lon_dir = "E" if att.lon >= 0 else "W"
         self.badge_gps.setText(f"📍 GPS: {abs(att.lat):.4f}°{lat_dir}, {abs(att.lon):.4f}°{lon_dir} | {int(att.alt_m)}m")
@@ -501,7 +530,13 @@ class HelicopterSatComBenchWindow(QMainWindow):
 
         primary_sat = sats[0] if sats else None
         if primary_sat:
-            self.badge_sat.setText(t("sat_label", name=primary_sat['name'], el=primary_sat['elevation_deg']))
+            dist_km = primary_sat.get("distance_km")
+            dist_badge = f" | {int(round(dist_km))} km" if dist_km is not None else ""
+            self.badge_sat.setText(t("sat_badge_full",
+                                     name=primary_sat['name'],
+                                     el=int(round(primary_sat['elevation_deg'])),
+                                     az=int(round(primary_sat['azimuth_deg'])),
+                                     dist=dist_badge))
             if primary_sat.get("is_masked"):
                 self.badge_los.setText(t("los_masked"))
                 self.badge_los.setStyleSheet("background: #991b1b; padding: 3px 8px; border-radius: 4px; color: #fecaca; font-weight: bold; font-size: 11px;")
@@ -842,11 +877,16 @@ class HelicopterSatComBenchWindow(QMainWindow):
             if export_path:
                 QMessageBox.information(self, "Export Complete", f"Session saved successfully ({export_format}):\n{export_path}")
 
+    def is_benchmarking(self) -> bool:
+        """Returns True when a benchmark test or suite is active to pause background map downloads."""
+        return self._suite_running or getattr(self.net_engine, "_test_running", False)
+
     def closeEvent(self, event):
         self.ui_timer.stop()
         self.orbit_timer.stop()
         self.telemetry_mgr.stop_flight_simulation()
         self.mobile_receiver.stop()
+        self.map_widget.tile_manager.stop()
         self.net_engine.stop_ping_monitor()
         self.net_engine.stop_iperf_test()
         self.net_engine.stop_local_server()

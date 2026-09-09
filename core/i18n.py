@@ -88,6 +88,11 @@ TRANSLATIONS = {
         "fr": "Radar Skyview (360°)",
         "ja": "スカイビューレーダー (360°)",
     },
+    "tab_footprint_map": {
+        "en": "🗺️ 2D Coverage Map (Footprints)",
+        "fr": "🗺️ Carte Couverture 2D (Footprints)",
+        "ja": "🗺️ 2Dカバレッジマップ (フットプリント)",
+    },
     "tab_heatmap": {
         "en": "Antenna Polar Heatmap",
         "fr": "Diagramme Polaire d'Antenne",
@@ -765,6 +770,115 @@ TRANSLATIONS = {
         "en": "Tail Boom Mask (El < 25°)",
         "fr": "Masque Poutre de Queue (El < 25°)",
         "ja": "テールブーム遮蔽 (仰角 < 25°)",
+    },
+    "radar_alt": {
+        "en": "Alt: {alt}m",
+        "fr": "Alt : {alt}m",
+        "ja": "高度: {alt}m",
+    },
+    "sat_badge_full": {
+        "en": "🛰️ {name} | El: {el}° | Az: {az}°{dist}",
+        "fr": "🛰️ {name} | El : {el}° | Az : {az}°{dist}",
+        "ja": "🛰️ {name} | 仰角: {el}° | 方位角: {az}°{dist}",
+    },
+
+    # -------------------------------------------------------------
+    # 2D Footprint Map Widget & Tile Manager
+    # -------------------------------------------------------------
+    "map_btn_center": {
+        "en": "🎯 Center Aircraft",
+        "fr": "🎯 Centrer Aéronef",
+        "ja": "🎯 機体位置へ移動",
+    },
+    "map_btn_world": {
+        "en": "🌐 World View",
+        "fr": "🌐 Vue Monde",
+        "ja": "🌐 全世界表示",
+    },
+    "map_btn_footprints_on": {
+        "en": "👁️ Footprints: ON",
+        "fr": "👁️ Cercles: ON",
+        "ja": "👁️ カバレッジ: ON",
+    },
+    "map_btn_footprints_off": {
+        "en": "👁️ Footprints: OFF",
+        "fr": "👁️ Cercles: OFF",
+        "ja": "👁️ カバレッジ: OFF",
+    },
+    "map_btn_night_on": {
+        "en": "🌙 Night: ON",
+        "fr": "🌙 Nuit: ON",
+        "ja": "🌙 ナイト: ON",
+    },
+    "map_btn_night_off": {
+        "en": "🌙 Night: OFF",
+        "fr": "🌙 Nuit: OFF",
+        "ja": "🌙 ナイト: OFF",
+    },
+    "map_btn_day": {
+        "en": "☀️ Day",
+        "fr": "☀️ Jour",
+        "ja": "☀️ デイ",
+    },
+    "map_zoom_label": {
+        "en": "🔍 Zoom: {z}/19",
+        "fr": "🔍 Zoom: {z}/19",
+        "ja": "🔍 ズーム: {z}/19",
+    },
+    "map_aircraft_label": {
+        "en": "Aircraft ({lat}, {lon})",
+        "fr": "Aéronef ({lat}, {lon})",
+        "ja": "航空機 ({lat}, {lon})",
+    },
+    "map_legend_bar": {
+        "en": "Ground Footprint: {radius} | Covered: {sats} sat | Zoom: {zoom}/19 (OSM)",
+        "fr": "Empreinte sol : {radius} | Couvert : {sats} sat | Zoom : {zoom}/19 (OSM)",
+        "ja": "地上フットプリント: {radius} | 捕捉: {sats} 衛星 | ズーム: {zoom}/19 (OSM)",
+    },
+    "map_legend_prefetch": {
+        "en": " | ⚡ Prefetch: {count}",
+        "fr": " | ⚡ Précharge : {count}",
+        "ja": " | ⚡ 先行読込: {count}",
+    },
+    "map_status_title": {
+        "en": "🗺️ OpenStreetMap: {constellation} ({count} sats, Radius ~{radius} km) | {status}",
+        "fr": "🗺️ OpenStreetMap : {constellation} ({count} sats, Rayon ~{radius} km) | {status}",
+        "ja": "🗺️ OpenStreetMap: {constellation} ({count} 衛星, 半径 ~{radius} km) | {status}",
+    },
+    "map_status_computing": {
+        "en": "🗺️ OpenStreetMap: {constellation} (Computing...)",
+        "fr": "🗺️ OpenStreetMap : {constellation} (Calcul en cours...)",
+        "ja": "🗺️ OpenStreetMap: {constellation} (計算中...)",
+    },
+    "map_status_perf_paused": {
+        "en": "⏸️ [Perf Test Active - Map Downloads Suspended]",
+        "fr": "⏸️ [Test Perf actif - Téléchargement suspendu]",
+        "ja": "⏸️ [ベンチマーク実行中 - 地図ダウンロード停止中]",
+    },
+    "map_status_covered": {
+        "en": "✅ Covered ({count} sat)",
+        "fr": "✅ Couvert ({count} sat)",
+        "ja": "✅ カバレッジ内 ({count} 衛星)",
+    },
+    "map_status_no_coverage": {
+        "en": "❌ Out of Direct Coverage",
+        "fr": "❌ Hors couverture directe",
+        "ja": "❌ カバレッジ外",
+    },
+    "map_tag_prefetch": {
+        "en": " [⚡ Prefetch: {count} tiles]",
+        "fr": " [⚡ Précharge: {count} dalles]",
+        "ja": " [⚡ 先行読込: {count} 枚]",
+    },
+    "map_tile_status_active": {
+        "en": "✅ Map download active",
+        "fr": "✅ Téléchargement carte actif",
+        "ja": "✅ 地図ダウンロード稼働中",
+    },
+    "map_tile_status_suspended": {
+        "en": "⏸️ Map download suspended (Network test active)",
+        "fr": "⏸️ Téléchargement carte suspendu (Test réseau actif)",
+        "ja": "⏸️ 地図ダウンロード停止中 (ネットワークテスト実行中)",
     },
 }
 
