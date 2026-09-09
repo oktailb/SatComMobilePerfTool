@@ -1,4 +1,4 @@
-# Helicopter SatCom Benchmark & Qualification Suite (EC135)
+# Helicopter SatCom Benchmark & Qualification Suite
 
 Suite logicielle Python de banc de test et de qualification de connectivité satellite embarquée pour hélicoptère.
 
@@ -7,7 +7,7 @@ Suite logicielle Python de banc de test et de qualification de connectivité sat
 - 🇫🇷 **[Guide Utilisateur en Français (GUIDE_UTILISATEUR.md)](GUIDE_UTILISATEUR.md)**
 - 🇯🇵 **[日本語ユーザーガイド (USER_GUIDE_JA.md)](USER_GUIDE_JA.md)**
 
-Conçu pour évaluer et caractériser les performances radioélectriques d'une antenne satellite fixée sur un hélicoptère (ex. EC135) orienté dans diverses directions (au sol sur plateau tournant ou en vol d'essai : virages 360°, cabré/piqué, roulis, passage sous le disque rotor).
+Conçu pour évaluer et caractériser les performances radioélectriques d'une antenne satellite fixée sur un hélicoptère orienté dans diverses directions (au sol sur plateau tournant ou en vol d'essai : virages 360°, cabré/piqué, roulis, passage sous le disque rotor).
 
 ---
 

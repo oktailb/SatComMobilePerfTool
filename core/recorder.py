@@ -263,7 +263,7 @@ class SessionRecorder:
                 "ResultatsIperf": {
                     "start": {
                         "connected": [],
-                        "version": "iperf 3.21 (EC135 SatCom Flight Bench)",
+                        "version": "iperf 3.21",
                         "system_info": f"CYGWIN_NT-10.0 {computer_name}"
                     },
                     "intervals": all_intervals,

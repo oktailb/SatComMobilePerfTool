@@ -1,6 +1,6 @@
 """
 Standalone Packaging & Distribution Script
-Helicopter SatCom Benchmark & Qualification Suite (EC135)
+Helicopter SatCom Benchmark & Qualification Suite
 
 Builds a 100% self-contained portable distribution folder or single-file executable
 using PyInstaller, including all assets, offline TLE caches, iperf3.exe, and cygwin1.dll.

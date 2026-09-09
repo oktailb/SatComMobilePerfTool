@@ -362,7 +362,7 @@ HTML_MOBILE_SENSOR_APP = """<!DOCTYPE html>
             <button class="lang-btn" onclick="setLang('ja')">日本語</button>
         </div>
         <h1>AIRBUS HELICOPTERS</h1>
-        <div class="sub" id="txtSub">EC135 SatCom IMU & GPS Mobile Streamer</div>
+        <div class="sub" id="txtSub">SatCom IMU & GPS Mobile Streamer</div>
         
         <button id="btnStart" class="btn" onclick="startSensors()">▶ ACTIVATE SENSORS (iOS / Android)</button>
         <div id="statusBadge" class="status-badge">WAITING FOR ACTIVATION</div>

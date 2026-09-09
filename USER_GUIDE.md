@@ -1,4 +1,4 @@
-# Comprehensive User Guide — Helicopter SatCom Benchmark & Qualification Suite (EC135)
+# Comprehensive User Guide — Helicopter SatCom Benchmark & Qualification Suite
 
 This document provides full technical and operational instructions for installation, configuration, ground bench testing, flight trials, and data analysis for the embedded helicopter satellite connectivity benchmark suite.
 
@@ -23,7 +23,7 @@ This document provides full technical and operational instructions for installat
 
 ## 1. Overview & Objectives
 
-The **Helicopter SatCom Benchmark & Orientation Qualifier (EC135)** is an engineering software suite designed to measure, correlate, and qualify the radio-frequency performance of an onboard satellite communication link (e.g. Starlink, OneWeb, Iridium NEXT, GPS) with the 3D dynamic attitude of the aircraft:
+The **Helicopter SatCom Benchmark & Orientation Qualifier** is an engineering software suite designed to measure, correlate, and qualify the radio-frequency performance of an onboard satellite communication link (e.g. Starlink, OneWeb, Iridium NEXT, GPS) with the 3D dynamic attitude of the aircraft:
 
 - **Aircraft 3D Attitude**: Heading ($0-360^\circ$), Pitch ($\pm 45^\circ$), Roll ($\pm 60^\circ$).
 - **Constellation Orbital Tracking**: Real-time topocentric ephemeris calculations via *Skyfield* and CelesTrak TLEs.

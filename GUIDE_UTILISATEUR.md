@@ -1,4 +1,4 @@
-# Guide Utilisateur Complet — Helicopter SatCom Benchmark & Qualification Suite (EC135)
+# Guide Utilisateur Complet — Helicopter SatCom Benchmark & Qualification Suite
 
 Ce document fournit la documentation complète pour l'installation, la configuration, l'utilisation en vol d'essai ou au sol, et l'exploitation des données du banc de qualification de connectivité satellite embarquée.
 
@@ -23,7 +23,7 @@ Ce document fournit la documentation complète pour l'installation, la configura
 
 ## 1. Présentation et Objectifs
 
-La suite logicielle **Helicopter SatCom Benchmark (EC135)** est un outil d'ingénierie conçu pour mesurer, corréler et qualifier les performances radioélectriques d'une liaison satellite embarquée sur hélicoptère en fonction de la dynamique tridimensionnelle de l'aéronef :
+La suite logicielle **Helicopter SatCom Benchmark ** est un outil d'ingénierie conçu pour mesurer, corréler et qualifier les performances radioélectriques d'une liaison satellite embarquée sur hélicoptère en fonction de la dynamique tridimensionnelle de l'aéronef :
 
 - **Attitude de l'appareil** : Cap (*Heading* $0-360^\circ$), Tangage (*Pitch* $\pm 45^\circ$), Roulis (*Roll* $\pm 60^\circ$).
 - **Position des constellations orbitales** : Starlink, OneWeb, Iridium NEXT, GPS/NAVSTAR calculées en temps réel via *Skyfield*.

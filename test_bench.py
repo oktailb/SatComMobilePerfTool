@@ -36,7 +36,7 @@ def test_full_pipeline():
     # 2. Test Engines & Telemetry
     print("\n[2] Initializing Orbital & Network Engines...")
     rec = SessionRecorder(output_dir="benches")
-    rec.start_session("Test_Flight_EC135", export_format="ALL")
+    rec.start_session("Test_Flight_", export_format="ALL")
 
     tel = TelemetryManager()
     sat_eng = SatelliteGeometryEngine()

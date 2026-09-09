@@ -15,9 +15,9 @@ TRANSLATIONS = {
     # General & App Header
     # -------------------------------------------------------------
     "app_title": {
-        "en": "Helicopter SatCom Benchmark & Orientation Qualifier - EC135",
-        "fr": "Banc de Test SatCom Hélicoptère & Qualification d'Assiette - EC135",
-        "ja": "ヘリコプター衛星通信ベンチマーク＆姿勢評価システム - EC135",
+        "en": "Helicopter SatCom Benchmark & Orientation Qualifier",
+        "fr": "Banc de Test SatCom Hélicoptère & Qualification d'Assiette",
+        "ja": "ヘリコプター衛星通信ベンチマーク＆姿勢評価システム",
     },
     "header_title": {
         "en": "HELICOPTER SATCOM BENCHMARK",
