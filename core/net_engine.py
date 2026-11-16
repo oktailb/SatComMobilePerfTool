@@ -306,7 +306,7 @@ class NetworkBenchmarkEngine:
                     now = time.time()
                     dt = now - last_time
                     if dt >= 1.0:
-                        mbps = ((bytes_sent_total - last_bytes) * 8.0) / (dt * 1e6)
+                        mbps = ((bytes_sent_total - last_bytes) * 8.0) / (dt * 1e3)
                         last_bytes = bytes_sent_total
                         last_time = now
                         with self._lock:
@@ -329,7 +329,7 @@ class NetworkBenchmarkEngine:
                     now = time.time()
                     dt = now - last_time
                     if dt >= 1.0:
-                        mbps = ((bytes_sent_total - last_bytes) * 8.0) / (dt * 1e6)
+                        mbps = ((bytes_sent_total - last_bytes) * 8.0) / (dt * 1e3)
                         last_bytes = bytes_sent_total
                         last_time = now
                         with self._lock:
@@ -430,7 +430,7 @@ class NetworkBenchmarkEngine:
                             jitter = s_data.get("jitter_ms", 0.0)
                             loss = s_data.get("lost_percent", 0.0)
                             with self._lock:
-                                self.current_metric.throughput_mbps = round(bps / 1e6, 2)
+                                self.current_metric.throughput_mbps = round(bps / 1e3, 2)
                                 self.current_metric.retransmissions = int(retrans)
                                 self.current_metric.jitter_ms = round(float(jitter), 2)
                                 self.current_metric.packet_loss_pct = round(float(loss), 2)

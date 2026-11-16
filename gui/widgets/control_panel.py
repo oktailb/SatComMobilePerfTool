@@ -152,7 +152,7 @@ class ControlPanelWidget(QWidget):
         fte_cfg_box.addWidget(self.lbl_phase_dur)
 
         self.spin_phase_dur = QSpinBox()
-        self.spin_phase_dur.setRange(2, 300)
+        self.spin_phase_dur.setRange(2, 3000)
         self.spin_phase_dur.setValue(10)
         self.spin_phase_dur.valueChanged.connect(self._on_phase_dur_changed)
         fte_cfg_box.addWidget(self.spin_phase_dur, stretch=1)
@@ -222,7 +222,7 @@ class ControlPanelWidget(QWidget):
         self.lbl_dur = QLabel()
         adv_grid.addWidget(self.lbl_dur, 1, 2)
         self.spin_duration = QSpinBox()
-        self.spin_duration.setRange(2, 300)
+        self.spin_duration.setRange(2, 3000)
         self.spin_duration.setValue(10)
         self.spin_duration.valueChanged.connect(self._on_spin_dur_changed)
         adv_grid.addWidget(self.spin_duration, 1, 3)

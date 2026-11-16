@@ -36,7 +36,7 @@ class RealtimeChartsWidget(QWidget):
 
         self.plot_bw = pg.PlotWidget()
         self.plot_bw.showGrid(x=True, y=True, alpha=0.2)
-        self.plot_bw.setLabel('left', 'Mbps', size='9pt')
+        self.plot_bw.setLabel('left', 'Kbps', size='9pt')
         self.plot_bw.setLabel('bottom', 'Time (s)', size='9pt')
         self.plot_bw.getAxis('left').setStyle(tickFont=tick_font)
         self.plot_bw.getAxis('bottom').setStyle(tickFont=tick_font)
@@ -69,12 +69,12 @@ class RealtimeChartsWidget(QWidget):
         self.lbl_val_bw.setStyleSheet("font-size: 24pt; font-weight: bold; color: #38bdf8;")
         card1_layout.addWidget(self.lbl_val_bw)
 
-        self.lbl_unit_bw = QLabel("Mbps")
+        self.lbl_unit_bw = QLabel("Kbps")
         self.lbl_unit_bw.setAlignment(Qt.AlignCenter)
         self.lbl_unit_bw.setStyleSheet("font-size: 11px; font-weight: bold; color: #94a3b8;")
         card1_layout.addWidget(self.lbl_unit_bw)
 
-        self.lbl_peak_bw = QLabel("Peak: 0.0 Mbps")
+        self.lbl_peak_bw = QLabel("Peak: 0.0 Kbps")
         self.lbl_peak_bw.setAlignment(Qt.AlignCenter)
         self.lbl_peak_bw.setStyleSheet("font-size: 8px; color: #64748b; margin-top: 2px;")
         card1_layout.addWidget(self.lbl_peak_bw)
@@ -292,7 +292,7 @@ class RealtimeChartsWidget(QWidget):
         self.lbl_val_bw.setText(f"{safe_bw:.1f}")
         if safe_bw > self._peak_bw:
             self._peak_bw = safe_bw
-            self.lbl_peak_bw.setText(f"Peak: {self._peak_bw:.1f} Mbps")
+            self.lbl_peak_bw.setText(f"Peak: {self._peak_bw:.1f} Kbps")
 
         if rtt_ms >= 0:
             self.lbl_val_rtt.setText(f"{rtt_ms:.0f}")
@@ -327,7 +327,7 @@ class RealtimeChartsWidget(QWidget):
         if hasattr(self, 'curve_retrans') and self.curve_retrans:
             self.curve_retrans.clear()
         self.lbl_val_bw.setText("0.0")
-        self.lbl_peak_bw.setText("Peak: 0.0 Mbps")
+        self.lbl_peak_bw.setText("Peak: 0.0 Kbps")
         self.lbl_val_rtt.setText("0.0")
         self.lbl_val_jitter.setText("Jitter: 0.0 ms")
         self.lbl_val_loss.setText("0.0 %")

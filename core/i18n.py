@@ -167,9 +167,9 @@ TRANSLATIONS = {
     # Charts & Live Metrics
     # -------------------------------------------------------------
     "chart_throughput": {
-        "en": "Instantaneous Throughput (Mbps)",
-        "fr": "Débit Instantané (Mbps)",
-        "ja": "瞬間スループット (Mbps)",
+        "en": "Instantaneous Throughput (Kbps)",
+        "fr": "Débit Instantané (Kbps)",
+        "ja": "瞬間スループット (Kbps)",
     },
     "chart_latency_jitter": {
         "en": "Latency RTT (ms) & Jitter (ms)",
