@@ -204,7 +204,31 @@ class ControlPanelWidget(QWidget):
 
         self.lbl_bw = QLabel()
         adv_grid.addWidget(self.lbl_bw, 0, 0)
-        self.edit_bw = QLineEdit("1000M")
+        self.edit_bw = QComboBox()
+        self.edit_bw.setEditable(True)
+        for bw_label, bw_val in [
+            ("10 Kbps (10K)", "10K"),
+            ("25 Kbps (25K)", "25K"),
+            ("50 Kbps (50K)", "50K"),
+            ("100 Kbps (100K)", "100K"),
+            ("250 Kbps (250K)", "250K"),
+            ("500 Kbps (500K)", "500K"),
+            ("1 000 Kbps (1M)", "1M"),
+            ("2 000 Kbps (2M)", "2M"),
+            ("5 000 Kbps (5M)", "5M"),
+            ("10 000 Kbps (10M)", "10M"),
+            ("25 000 Kbps (25M)", "25M"),
+            ("50 000 Kbps (50M)", "50M"),
+            ("100 000 Kbps (100M)", "100M"),
+            ("250 000 Kbps (250M)", "250M"),
+            ("500 000 Kbps (500M)", "500M"),
+            ("1 000 000 Kbps (1G)", "1G"),
+            ("2 500 000 Kbps (2.5G)", "2.5G"),
+            ("5 000 000 Kbps (5G)", "5G"),
+            ("10 000 000 Kbps (10G)", "10G"),
+        ]:
+            self.edit_bw.addItem(bw_label, bw_val)
+        self.edit_bw.setCurrentIndex(12)  # Default 100M (100,000 Kbps)
         adv_grid.addWidget(self.edit_bw, 0, 1)
 
         self.lbl_proto = QLabel()
@@ -613,18 +637,27 @@ class ControlPanelWidget(QWidget):
                     break
         self.local_server_toggled.emit(checked)
 
+    def _get_selected_bw_arg(self) -> str:
+        val = self.edit_bw.currentData()
+        if val:
+            return str(val).strip()
+        raw = self.edit_bw.currentText().strip()
+        if "(" in raw and ")" in raw:
+            return raw.split("(")[-1].split(")")[0].strip()
+        return raw or "100M"
+
     def _on_start_single(self):
         server = self.edit_server.text().strip()
         proto = self.combo_proto.currentText()
         direction = "DOWNLOAD" if "DOWNLOAD" in self.combo_dir.currentText() else "UPLOAD"
-        bw = self.edit_bw.text().strip()
+        bw = self._get_selected_bw_arg()
         dur = self.spin_duration.value()
         self.start_single_test_requested.emit(server, proto, direction, bw, dur)
 
     def _on_start_suite(self):
         server = self.edit_server.text().strip()
         dur = self.spin_phase_dur.value()
-        bw = self.edit_bw.text().strip()
+        bw = self._get_selected_bw_arg()
         self.start_suite_requested.emit(server, dur, bw)
 
     def _on_start_360_audit(self):

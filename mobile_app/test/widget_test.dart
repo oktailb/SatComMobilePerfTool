@@ -7,7 +7,7 @@ import 'package:satcom_mobile_perf/domain/models/session_models.dart';
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
-  test('SGP4 Orbital Engine computes visible satellites, distances, Doppler & footprints', () async {
+  test('SGP4 Orbital Engine computes visible satellites, ECEF, distances, Doppler & footprints', () async {
     final service = Sgp4OrbitalService();
     final count = await service.loadConstellation('Starlink');
     expect(count, greaterThan(0));
@@ -28,8 +28,16 @@ void main() {
       expect(top.distanceKm, greaterThan(200.0));
       expect(top.orbitalAltKm, greaterThan(200.0));
       expect(top.freeSpacePathLossDb, greaterThan(100.0));
+      expect(top.propagationDelayMs, greaterThan(0.5));
       expect(top.relAzimuthDeg, inInclusiveRange(0.0, 360.0));
     }
+  });
+
+  test('BandwidthPreset covers 10K (10 Kbps) to 10G (10,000,000 Kbps) typical presets', () {
+    expect(BandwidthPreset.typicalPresets.first.id, equals('10K'));
+    expect(BandwidthPreset.typicalPresets.first.kbps, equals(10.0));
+    expect(BandwidthPreset.typicalPresets.last.id, equals('10G'));
+    expect(BandwidthPreset.typicalPresets.last.kbps, equals(10000000.0));
   });
 
   test('PhaseRadarMemory stores multi-axis Heading, Pitch and Roll performance bins across 4 modes', () {
@@ -69,7 +77,7 @@ void main() {
     expect((json['by_roll_5deg'] as Map).isNotEmpty, isTrue);
   });
 
-  test('CorrelatedSample includes enriched satellite and aircraft telemetry fields', () {
+  test('CorrelatedSample includes full positional, angular, ECEF, RF and aircraft telemetry fields', () {
     final att = AttitudeState(
       timestamp: DateTime.now(),
       lat: 34.6328,
@@ -80,6 +88,8 @@ void main() {
       rollDeg: -12.0,
       groundSpeedKmh: 185.0,
       gpsTrackDeg: 174.0,
+      yawRateDps: 3.2,
+      gLoadNormal: 1.15,
     );
     final net = LiveNetworkMetric(
       timestamp: DateTime.now(),
@@ -103,9 +113,12 @@ void main() {
     final json = sample.toJson();
     expect(json['constellation'], equals('OneWeb'));
     expect(json['heli_crab_angle_deg'], closeTo(6.0, 0.1));
+    expect(json['throughput_kbps'], closeTo(112400.0, 0.1));
     expect(json.containsKey('sat_distance_km'), isTrue);
     expect(json.containsKey('sat_orbital_alt_km'), isTrue);
+    expect(json.containsKey('sat_ecef_x_km'), isTrue);
     expect(json.containsKey('sat_doppler_shift_hz'), isTrue);
+    expect(json.containsKey('sat_propagation_delay_ms'), isTrue);
     expect(json.containsKey('sat_fspl_db'), isTrue);
     expect(sample.toCsvRow().length, equals(CorrelatedSample.csvHeaders.length));
   });

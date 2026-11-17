@@ -466,14 +466,14 @@ class NetworkBenchmarkEngine:
                             val = float(bw_match.group(1))
                             unit = bw_match.group(2).lower()
                             if "g" in unit:
-                                mbps = val * 1000.0
-                            elif "k" in unit:
-                                mbps = val / 1000.0
+                                kbps = val * 1e6
                             elif "m" in unit:
-                                mbps = val
+                                kbps = val * 1e3
+                            elif "k" in unit:
+                                kbps = val
                             else:
-                                mbps = val / 1e6
-                            self.current_metric.throughput_mbps = round(mbps, 2)
+                                kbps = val / 1e3
+                            self.current_metric.throughput_mbps = round(kbps, 2)
 
                         if retrans_match:
                             self.current_metric.retransmissions = int(retrans_match.group(2))
