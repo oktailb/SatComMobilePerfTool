@@ -214,10 +214,15 @@ class NetworkBenchmarkService {
     onStatusUpdate?.call(_cancelRequested ? 'Test arrêté' : 'Prêt');
   }
 
-  /// Runs the 4 modes sequentially one after another (never in parallel).
-  Future<void> runSequentialFourModes({
-    required int phaseDurationSeconds,
+  /// Runs a continuous Time-Division Multiplexed (Round-Robin) cycle across all 4 modes
+  /// (`UDP_DOWN` -> `UDP_UP` -> `TCP_DOWN` -> `TCP_UP`, [sliceSeconds] per mode, default 3s)
+  /// until [stopTest] is called.
+  /// This ensures only 1 protocol/direction occupies the SatCom link at any instant
+  /// (zero TCP/UDP self-congestion or ACK starvation), while sampling all 4 modes
+  /// transparently throughout the flight without requiring telecom expertise from the FTE.
+  Future<void> runContinuousAutoCycleFourModes({
     required BandwidthPreset bandwidth,
+    int sliceSeconds = 3,
     void Function(String status)? onStatusUpdate,
   }) async {
     if (_isRunning) return;
@@ -226,18 +231,13 @@ class NetworkBenchmarkService {
     _bandwidthPreset = bandwidth;
 
     const phases = TestPhaseMode.activeModes;
-    for (int idx = 0; idx < phases.length; idx++) {
-      if (_cancelRequested) break;
-      final phase = phases[idx];
-      onStatusUpdate?.call(
-        'Phase ${idx + 1}/4 : ${phase.label} (${bandwidth.id} • ${phaseDurationSeconds}s)',
-      );
-      await _executePhase(phase, phaseDurationSeconds, bandwidth);
+    int cycleIdx = 0;
 
-      if (!_cancelRequested && idx < phases.length - 1) {
-        onStatusUpdate?.call('Transition inter-phase (purge socket 2s)...');
-        await Future.delayed(const Duration(seconds: 2));
-      }
+    while (!_cancelRequested) {
+      final mode = phases[cycleIdx % phases.length];
+      cycleIdx++;
+      onStatusUpdate?.call('AUTO 4 MODES • ${mode.code} (${bandwidth.id})');
+      await _executePhase(mode, sliceSeconds, bandwidth);
     }
 
     _isRunning = false;
@@ -246,10 +246,10 @@ class NetworkBenchmarkService {
       mode: TestPhaseMode.idle,
       testType: 'IDLE',
       throughputKbps: 0.0,
-      rawStatus: _cancelRequested ? 'Arrêté' : 'Suite 4 modes terminée',
+      rawStatus: 'Arrêté',
     );
     _metricController.add(_currentMetric);
-    onStatusUpdate?.call(_cancelRequested ? 'Suite arrêtée' : 'Suite 4 modes terminée');
+    onStatusUpdate?.call('Prêt');
   }
 
   void stopTest() {

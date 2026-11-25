@@ -1,6 +1,8 @@
+import 'dart:io';
 import 'dart:math' as math;
 import 'package:flutter/services.dart' show rootBundle;
 import 'package:http/http.dart' as http;
+import 'package:path_provider/path_provider.dart';
 
 /// Complete 3D positional, angular, kinematic, and RF link state of a satellite
 /// relative to both the Earth (ECEF / Geodetic / NED) and the Helicopter Body-Frame.
@@ -208,6 +210,7 @@ class TleElement {
 }
 
 /// Real-time SGP4 / J2 Orbital Propagation & Helicopter Body-Frame Geometry Engine.
+/// Automatically refreshes TLEs from CelesTrak on startup and caches them on device storage.
 class Sgp4OrbitalService {
   static const Map<String, String> _assetFiles = {
     'Starlink': 'assets/tle/starlink.tle',
@@ -223,17 +226,15 @@ class Sgp4OrbitalService {
     'GPS (NAVSTAR)': 'https://celestrak.org/NORAD/elements/gp.php?GROUP=gps-ops&FORMAT=tle',
   };
 
-  /// Nominal downlink carrier frequency (GHz) per constellation for Doppler & FSPL.
   static double carrierFrequencyGhz(String constellation) {
     final c = constellation.toLowerCase();
-    if (c.contains('starlink')) return 11.7; // Ku-Band downlink
-    if (c.contains('oneweb')) return 11.7;   // Ku-Band downlink
-    if (c.contains('iridium')) return 1.621; // L-Band
-    if (c.contains('gps')) return 1.57542;   // GPS L1
+    if (c.contains('starlink')) return 11.7;
+    if (c.contains('oneweb')) return 11.7;
+    if (c.contains('iridium')) return 1.621;
+    if (c.contains('gps')) return 1.57542;
     return 11.7;
   }
 
-  /// Nominal minimum elevation angle (deg) per constellation for ground footprints.
   static double nominalMinElevationDeg(String constellation) {
     final c = constellation.toLowerCase();
     if (c.contains('starlink')) return 25.0;
@@ -245,33 +246,71 @@ class Sgp4OrbitalService {
 
   String currentConstellation = 'Starlink';
   List<TleElement> _satellites = [];
+  final Set<String> _refreshedOnlineThisSession = {};
+  bool isLastLoadFromOnlineOrCache = false;
 
   int get satelliteCount => _satellites.length;
 
-  /// Loads TLE constellation from bundled assets, with optional CelesTrak online refresh
-  /// and embedded fallback TLEs so offline / unit test execution never fails.
+  Future<File?> _getDeviceCachedTleFile(String name) async {
+    try {
+      final dir = await getApplicationDocumentsDirectory();
+      final cacheDir = Directory('${dir.path}/tle_cache');
+      if (!cacheDir.existsSync()) {
+        cacheDir.createSync(recursive: true);
+      }
+      final safeName = name.replaceAll(' ', '_').toLowerCase();
+      return File('${cacheDir.path}/$safeName.tle');
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// Loads TLE constellation:
+  /// 1. If [forceOnlineUpdate] is true, downloads fresh TLEs from CelesTrak and persists them on device.
+  /// 2. Otherwise loads from the persistent device cache (if previously downloaded), or bundled assets.
   Future<int> loadConstellation(String name, {bool forceOnlineUpdate = false}) async {
     currentConstellation = name;
     String? rawTle;
+    final cacheFile = await _getDeviceCachedTleFile(name);
 
     if (forceOnlineUpdate) {
       final url = _celestrakUrls[name];
       if (url != null) {
         try {
-          final resp = await http.get(Uri.parse(url)).timeout(const Duration(seconds: 4));
+          final resp = await http
+              .get(Uri.parse(url))
+              .timeout(const Duration(seconds: 5));
           if (resp.statusCode == 200 && resp.body.length > 100) {
             rawTle = resp.body;
+            _refreshedOnlineThisSession.add(name);
+            isLastLoadFromOnlineOrCache = true;
+            if (cacheFile != null) {
+              await cacheFile.writeAsString(rawTle, flush: true);
+            }
           }
         } catch (_) {}
       }
     }
 
+    // Check persistent device cache from previous online update
+    if (rawTle == null && cacheFile != null && cacheFile.existsSync()) {
+      try {
+        final cached = await cacheFile.readAsString();
+        if (cached.length > 100) {
+          rawTle = cached;
+          isLastLoadFromOnlineOrCache = true;
+        }
+      } catch (_) {}
+    }
+
+    // Fallback to bundled asset TLE
     if (rawTle == null) {
       final assetPath = _assetFiles[name] ?? 'assets/tle/starlink.tle';
       try {
         final content = await rootBundle.loadString(assetPath);
         if (content.length > 100) {
           rawTle = content;
+          isLastLoadFromOnlineOrCache = false;
         }
       } catch (_) {}
     }
@@ -299,6 +338,10 @@ class Sgp4OrbitalService {
     return _satellites.length;
   }
 
+  /// Whether [name] has already been refreshed from CelesTrak during this app launch.
+  bool wasRefreshedOnlineThisSession(String name) =>
+      _refreshedOnlineThisSession.contains(name);
+
   /// Computes visible satellites, 3D helicopter body-frame angles, RF parameters,
   /// and ground coverage footprints at the given observer coordinates and attitude.
   OrbitalComputationResult computeSkyAndFootprints({
@@ -316,14 +359,17 @@ class Sgp4OrbitalService {
     final now = (utcNow ?? DateTime.now()).toUtc();
     if (_satellites.isEmpty) {
       final fallback = _embeddedFallbackTle(currentConstellation);
-      final lines = fallback.split(RegExp(r'\r?\n')).map((l) => l.trim()).where((l) => l.isNotEmpty).toList();
+      final lines = fallback
+          .split(RegExp(r'\r?\n'))
+          .map((l) => l.trim())
+          .where((l) => l.isNotEmpty)
+          .toList();
       for (int i = 0; i <= lines.length - 3; i += 3) {
         final tle = TleElement.parse(lines[i], lines[i + 1], lines[i + 2]);
         if (tle != null) _satellites.add(tle);
       }
     }
 
-    // Observer WGS-84 ECEF position (km)
     const double aEarth = 6378.137;
     const double e2Earth = 0.00669437999014;
     final latRad = lat * math.pi / 180.0;
@@ -339,10 +385,8 @@ class Sgp4OrbitalService {
     final obsY = (nPrime + altKm) * cosLat * sinLon;
     final obsZ = (nPrime * (1.0 - e2Earth) + altKm) * sinLat;
 
-    // Rotation Matrix: Local NED -> Helicopter Body Frame (Z-Y-X Euler: Heading, Pitch, Roll)
     final rNedToBody = _eulerNedToBodyMatrix(headingDeg, pitchDeg, rollDeg);
 
-    // Antenna Boresight vector in Body Frame (default 90° El = Zenith = [0, 0, -1])
     final bsElRad = antennaBoresightElDeg * math.pi / 180.0;
     final bsAzRad = antennaBoresightAzDeg * math.pi / 180.0;
     final bsX = math.cos(bsElRad) * math.cos(bsAzRad);
@@ -360,6 +404,10 @@ class Sgp4OrbitalService {
 
     final gmstRad = _greenwichMeanSiderealTimeRad(now);
 
+    // If a constellation has > 1000 satellites (e.g. full live Starlink ~6000 sats),
+    // keep all covering/regional footprints within ~45° of observer to keep UI rendering at 60 FPS.
+    final isMegaConstellation = _satellites.length > 800;
+
     for (final tle in _satellites) {
       final stateEcef = _propagateSgp4J2Ecef(tle, now, gmstRad);
       final sx = stateEcef[0];
@@ -369,7 +417,6 @@ class Sgp4OrbitalService {
       final vy = stateEcef[4];
       final vz = stateEcef[5];
 
-      // Sub-satellite geodetic coordinates
       final rMag = math.sqrt(sx * sx + sy * sy + sz * sz);
       final subLatRad = math.asin((sz / rMag).clamp(-1.0, 1.0));
       final subLonRad = math.atan2(sy, sx);
@@ -377,41 +424,42 @@ class Sgp4OrbitalService {
       final subLonDeg = subLonRad * 180.0 / math.pi;
       final satAltKm = math.max(150.0, rMag - rEarthMeanKm);
 
-      // Footprint radius & Earth central angle
-      final ratio = ((rEarthMeanKm / (rEarthMeanKm + satAltKm)) * cosFpMinEl).clamp(-1.0, 1.0);
-      final psiMaxRad = math.max(0.0, math.acos(ratio) - fpMinElRad);
-      final psiMaxDeg = psiMaxRad * 180.0 / math.pi;
-      final fpRadiusKm = rEarthMeanKm * psiMaxRad;
-
-      // Great-circle angular distance between observer and sub-satellite point
       final dLon = subLonRad - lonRad;
       final cosCentral = (sinLat * math.sin(subLatRad) +
               cosLat * math.cos(subLatRad) * math.cos(dLon))
           .clamp(-1.0, 1.0);
       final centralAngleRad = math.acos(cosCentral);
       final centralAngleDeg = centralAngleRad * 180.0 / math.pi;
+
+      final ratio = ((rEarthMeanKm / (rEarthMeanKm + satAltKm)) * cosFpMinEl).clamp(-1.0, 1.0);
+      final psiMaxRad = math.max(0.0, math.acos(ratio) - fpMinElRad);
+      final psiMaxDeg = psiMaxRad * 180.0 / math.pi;
+      final fpRadiusKm = rEarthMeanKm * psiMaxRad;
       final coversObs = centralAngleRad <= psiMaxRad;
 
-      footprintList.add(SatelliteFootprint(
-        name: tle.name,
-        noradId: tle.noradId,
-        lat: _round(subLatDeg, 4),
-        lon: _round(subLonDeg, 4),
-        altKm: _round(satAltKm, 1),
-        minElevationDeg: fpMinElDeg,
-        psiDeg: _round(psiMaxDeg, 2),
-        footprintRadiusKm: _round(fpRadiusKm, 1),
-        coversObserver: coversObs,
-      ));
+      if (!isMegaConstellation || coversObs || centralAngleDeg <= 35.0) {
+        footprintList.add(SatelliteFootprint(
+          name: tle.name,
+          noradId: tle.noradId,
+          lat: _round(subLatDeg, 4),
+          lon: _round(subLonDeg, 4),
+          altKm: _round(satAltKm, 1),
+          minElevationDeg: fpMinElDeg,
+          psiDeg: _round(psiMaxDeg, 2),
+          footprintRadiusKm: _round(fpRadiusKm, 1),
+          coversObserver: coversObs,
+        ));
+      }
 
-      // Topocentric slant vector (Satellite - Observer) in ECEF
+      // Fast horizon cull for mega-constellations (> 65° central angle cannot be above horizon in LEO)
+      if (isMegaConstellation && centralAngleDeg > 65.0) continue;
+
       final dx = sx - obsX;
       final dy = sy - obsY;
       final dz = sz - obsZ;
       final rangeKm = math.sqrt(dx * dx + dy * dy + dz * dz);
       if (rangeKm < 1.0) continue;
 
-      // Convert ECEF difference vector to Local NED (North, East, Down)
       final north = -sinLat * cosLon * dx - sinLat * sinLon * dy + cosLat * dz;
       final east = -sinLon * dx + cosLon * dy;
       final up = cosLat * cosLon * dx + cosLat * sinLon * dy + sinLat * dz;
@@ -425,27 +473,19 @@ class Sgp4OrbitalService {
       final azRad = math.atan2(east, north);
       final azDeg = (azRad * 180.0 / math.pi + 360.0) % 360.0;
 
-      // Radial velocity (range rate in km/s): projection of relative velocity onto line-of-sight
       final rangeRateKmS = (dx * vx + dy * vy + dz * vz) / rangeKm;
 
-      // Doppler shift (Hz): f_d = -(v_r / c) * f_c
       const double cKmPerS = 299792.458;
       final dopplerHz = -(rangeRateKmS / cKmPerS) * (freqGhz * 1e9);
-
-      // One-way propagation delay (ms)
       final propDelayMs = (rangeKm / cKmPerS) * 1000.0;
-
-      // Free-Space Path Loss (dB): 20*log10(d_km) + 20*log10(f_GHz) + 92.45
       final fsplDb = 20.0 * (math.log(rangeKm) / math.ln10) +
           20.0 * (math.log(freqGhz) / math.ln10) +
           92.45;
 
-      // Unit LOS vector in NED
       final uNorth = north / rangeKm;
       final uEast = east / rangeKm;
       final uDown = down / rangeKm;
 
-      // Transform to Helicopter Body Frame
       final bx = rNedToBody[0][0] * uNorth + rNedToBody[0][1] * uEast + rNedToBody[0][2] * uDown;
       final by = rNedToBody[1][0] * uNorth + rNedToBody[1][1] * uEast + rNedToBody[1][2] * uDown;
       final bz = rNedToBody[2][0] * uNorth + rNedToBody[2][1] * uEast + rNedToBody[2][2] * uDown;
@@ -453,11 +493,9 @@ class Sgp4OrbitalService {
       final relAzDeg = (math.atan2(by, bx) * 180.0 / math.pi + 360.0) % 360.0;
       final relElDeg = math.asin((-bz).clamp(-1.0, 1.0)) * 180.0 / math.pi;
 
-      // Off-boresight angle relative to antenna axis
       final cosOff = (bx * bsX + by * bsY + bz * bsZ).clamp(-1.0, 1.0);
       final offBoresightDeg = math.acos(cosOff) * 180.0 / math.pi;
 
-      // Masking evaluation in Helicopter Body Frame
       final maskEval = _evaluateHelicopterMasking(relAzDeg, relElDeg);
 
       visibleList.add(SatellitePosition(
@@ -490,7 +528,6 @@ class Sgp4OrbitalService {
       ));
     }
 
-    // Sort visible satellites by highest elevation first (primary serving candidate first)
     visibleList.sort((a, b) => b.elevationDeg.compareTo(a.elevationDeg));
 
     return OrbitalComputationResult(
@@ -499,17 +536,14 @@ class Sgp4OrbitalService {
     );
   }
 
-  /// Propagates TLE using Keplerian orbit + J2 Earth oblateness secular perturbations
-  /// into Earth-Centered Earth-Fixed (ECEF) position [x,y,z] (km) and velocity [vx,vy,vz] (km/s).
   static List<double> _propagateSgp4J2Ecef(TleElement tle, DateTime utcNow, double gmstRad) {
-    const double mu = 398600.4418; // km^3 / s^2
-    const double rEarth = 6378.137; // km
+    const double mu = 398600.4418;
+    const double rEarth = 6378.137;
     const double j2 = 1.08262668e-3;
-    const double omegaEarth = 7.2921150e-5; // rad/s
+    const double omegaEarth = 7.2921150e-5;
 
     final dtSec = utcNow.difference(tle.epochUtc).inMilliseconds / 1000.0;
 
-    // Mean motion in rad/s
     final n0 = tle.meanMotionRevPerDay * 2.0 * math.pi / 86400.0;
     final a0 = math.pow(mu / (n0 * n0), 1.0 / 3.0).toDouble();
     final e = tle.eccentricity.clamp(0.0, 0.99);
@@ -517,11 +551,9 @@ class Sgp4OrbitalService {
     final cosI = math.cos(incRad);
     final sinI = math.sin(incRad);
 
-    // Semi-latus rectum p
     final p = a0 * (1.0 - e * e);
     final j2Factor = 1.5 * j2 * (rEarth * rEarth) / (p * p) * n0;
 
-    // Secular rates due to J2
     final raanDot = -j2Factor * cosI;
     final argPDot = 0.5 * j2Factor * (5.0 * cosI * cosI - 1.0);
     final maDot = n0 + 0.5 * j2Factor * math.sqrt(1.0 - e * e) * (3.0 * cosI * cosI - 1.0);
@@ -530,7 +562,6 @@ class Sgp4OrbitalService {
     final argP = (tle.argPerigeeDeg * math.pi / 180.0 + argPDot * dtSec) % (2.0 * math.pi);
     final M = (tle.meanAnomalyDeg * math.pi / 180.0 + maDot * dtSec) % (2.0 * math.pi);
 
-    // Solve Kepler's equation M = E - e*sin(E) via Newton-Raphson
     double E = M;
     for (int iter = 0; iter < 6; iter++) {
       final f = E - e * math.sin(E) - M;
@@ -542,23 +573,19 @@ class Sgp4OrbitalService {
     final cosE = math.cos(E);
     final sqrtOneMinusE2 = math.sqrt(1.0 - e * e);
 
-    // True anomaly nu and orbital radius r
     final nu = math.atan2(sqrtOneMinusE2 * sinE, cosE - e);
     final r = a0 * (1.0 - e * cosE);
 
-    // Argument of latitude u = argP + nu
     final u = argP + nu;
     final cosU = math.cos(u);
     final sinU = math.sin(u);
     final cosRaan = math.cos(raan);
     final sinRaan = math.sin(raan);
 
-    // Position in ECI (km)
     final xEci = r * (cosRaan * cosU - sinRaan * sinU * cosI);
     final yEci = r * (sinRaan * cosU + cosRaan * sinU * cosI);
     final zEci = r * (sinU * sinI);
 
-    // Velocity in orbital plane & ECI (km/s)
     final eDot = n0 / (1.0 - e * cosE);
     final rDot = a0 * e * sinE * eDot;
     final rNuDot = a0 * sqrtOneMinusE2 * eDot;
@@ -570,7 +597,6 @@ class Sgp4OrbitalService {
     final vyEci = sinRaan * vxOrb + cosRaan * vyOrb * cosI;
     final vzEci = vyOrb * sinI;
 
-    // Rotate ECI -> ECEF using Greenwich Mean Sidereal Time (GMST)
     final cosG = math.cos(gmstRad);
     final sinG = math.sin(gmstRad);
 
@@ -578,7 +604,6 @@ class Sgp4OrbitalService {
     final yEcef = -sinG * xEci + cosG * yEci;
     final zEcef = zEci;
 
-    // ECEF velocity includes Earth rotation cross product (-omega x r)
     final vxEcef = cosG * vxEci + sinG * vyEci + omegaEarth * yEcef;
     final vyEcef = -sinG * vxEci + cosG * vyEci - omegaEarth * xEcef;
     final vzEcef = vzEci;
@@ -643,12 +668,6 @@ ONEWEB-0011
 ONEWEB-0012
 1 44060U 19010D   26243.50000000  .00000100  00000-0  10000-4 0  9994
 2 44060  87.4000 230.7800 0001800  85.1200 275.0100 13.10234000123454
-ONEWEB-0020
-1 45131U 20008A   26243.50000000  .00000100  00000-0  10000-4 0  9995
-2 45131  87.4000  30.1200 0001800  70.2300 289.8900 13.10234000123455
-ONEWEB-0021
-1 45132U 20008B   26243.50000000  .00000100  00000-0  10000-4 0  9996
-2 45132  87.4000  70.3400 0001800  73.4500 286.6700 13.10234000123456
 ''';
     } else if (constellation.toLowerCase().contains('iridium')) {
       return '''
@@ -658,12 +677,6 @@ IRIDIUM 100
 IRIDIUM 102
 1 41918U 17003B   26243.50000000  .00000050  00000-0  10000-4 0  9992
 2 41918  86.3980 155.8910 0002100  95.3400 264.7800 14.34215000123452
-IRIDIUM 103
-1 41919U 17003C   26243.50000000  .00000050  00000-0  10000-4 0  9993
-2 41919  86.3980 185.1200 0002100  98.5400 261.5000 14.34215000123453
-IRIDIUM 104
-1 41920U 17003D   26243.50000000  .00000050  00000-0  10000-4 0  9994
-2 41920  86.3980 215.3400 0002100 101.8900 258.1200 14.34215000123454
 ''';
     } else if (constellation.toLowerCase().contains('gps')) {
       return '''
@@ -673,9 +686,6 @@ NAVSTAR 43 (USA 132)
 NAVSTAR 45 (USA 145)
 1 25933U 99055A   26243.50000000  .00000010  00000-0  10000-4 0  9992
 2 25933  55.3200 202.4500 0061000 215.3400 144.6600  2.00567000123452
-NAVSTAR 53 (USA 168)
-1 27704U 03010A   26243.50000000  .00000010  00000-0  10000-4 0  9993
-2 27704  55.1200 262.7800 0048000 220.5600 139.4400  2.00567000123453
 ''';
     }
     return '''
@@ -685,19 +695,6 @@ STARLINK-1007
 STARLINK-1008
 1 44714U 19074B   26243.50000000  .00001000  00000-0  10000-3 0  9992
 2 44714  53.0540 145.5432 0001234  85.5432 275.5432 15.06412345123456
-STARLINK-1010
-1 44716U 19074D   26243.50000000  .00001000  00000-0  10000-3 0  9994
-2 44716  53.0540 180.9876 0001234  90.9876 270.9876 15.06412345123456
-STARLINK-1020
-1 44726U 19074N   26243.50000000  .00001000  00000-0  10000-3 0  9995
-2 44726  53.0540 215.1111 0001234  95.1111 265.1111 15.06412345123456
-STARLINK-3010
-1 51000U 22001A   26243.50000000  .00001000  00000-0  10000-3 0  9996
-2 51000  53.2000  45.0000 0001500  45.0000 315.0000 15.10000000100001
-STARLINK-3020
-1 51001U 22001B   26243.50000000  .00001000  00000-0  10000-3 0  9997
-2 51001  53.2000  75.0000 0001500  50.0000 310.0000 15.10000000100002
 ''';
   }
 }
-

@@ -4,8 +4,7 @@ import 'package:satcom_mobile_perf/data/services/sgp4_orbital_service.dart';
 import 'package:satcom_mobile_perf/domain/models/attitude_state.dart';
 
 /// Unified 2D Cartographic Map + 360° Compass & Skyview Dome (HSI Overlay).
-/// Replaces the separate "Polar Radar" and "Footprint Map" tabs from the desktop PoC
-/// with a single integrated cockpit display.
+/// High-visibility map rendering underneath a transparent, high-contrast compass rose.
 class FusedCompassMapWidget extends StatefulWidget {
   final AttitudeState attitude;
   final List<SatellitePosition> visibleSatellites;
@@ -31,7 +30,7 @@ class FusedCompassMapWidget extends StatefulWidget {
 }
 
 class _FusedCompassMapWidgetState extends State<FusedCompassMapWidget> {
-  int _zoom = 7;
+  int _zoom = 10;
   bool _followHelicopter = true;
   bool _showFootprints = true;
   bool _showSkyDomeOverlay = true;
@@ -53,7 +52,6 @@ class _FusedCompassMapWidgetState extends State<FusedCompassMapWidget> {
       _panCenterLat = widget.attitude.lat;
       _panCenterLon = widget.attitude.lon;
     }
-    // Append to breadcrumb trail if moved > ~30m
     if (_gpsTrail.isEmpty) {
       _gpsTrail.add((widget.attitude.lat, widget.attitude.lon));
     } else {
@@ -90,14 +88,14 @@ class _FusedCompassMapWidgetState extends State<FusedCompassMapWidget> {
 
     return Container(
       decoration: BoxDecoration(
-        color: const Color(0xFF070D19),
+        color: const Color(0xFF1E293B),
         borderRadius: BorderRadius.circular(10),
-        border: Border.all(color: const Color(0xFF1E293B), width: 1.2),
+        border: Border.all(color: const Color(0xFF334155), width: 1.2),
       ),
       clipBehavior: Clip.antiAlias,
       child: Stack(
         children: [
-          // 1. OSM Raster Tiles Layer (paused automatically during active network benchmark)
+          // 1. High-Visibility OSM Raster Tiles Layer + Transparent Compass/Skyview Overlay
           Positioned.fill(
             child: GestureDetector(
               onPanUpdate: _onPanUpdate,
@@ -105,9 +103,7 @@ class _FusedCompassMapWidgetState extends State<FusedCompassMapWidget> {
                 builder: (context, constraints) {
                   return Stack(
                     children: [
-                      if (!widget.isBenchmarkRunning)
-                        _buildOsmTileGrid(constraints.maxWidth, constraints.maxHeight),
-                      // 2. Vector Map + Footprints + Fused 360° Compass & Skyview Dome
+                      _buildOsmTileGrid(constraints.maxWidth, constraints.maxHeight),
                       CustomPaint(
                         size: Size(constraints.maxWidth, constraints.maxHeight),
                         painter: _FusedCompassMapPainter(
@@ -129,7 +125,7 @@ class _FusedCompassMapWidgetState extends State<FusedCompassMapWidget> {
             ),
           ),
 
-          // 3. Top-Left Attitude & Primary Satellite HUD Overlay
+          // 2. Top-Left Attitude & Primary Satellite HUD Overlay
           Positioned(
             top: 8,
             left: 8,
@@ -181,7 +177,7 @@ class _FusedCompassMapWidgetState extends State<FusedCompassMapWidget> {
                             Text(
                               'Dérive ${att.crabAngleDeg.toStringAsFixed(0)}° • ${att.gLoadNormal.toStringAsFixed(2)}G',
                               style: const TextStyle(
-                                color: Color(0xFF94A3B8),
+                                color: Color(0xFFCBD5E1),
                                 fontSize: 10,
                               ),
                             ),
@@ -222,7 +218,7 @@ class _FusedCompassMapWidgetState extends State<FusedCompassMapWidget> {
                   child: Container(
                     padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 7),
                     decoration: BoxDecoration(
-                      color: const Color(0xE61E293B),
+                      color: const Color(0xE60F172A),
                       borderRadius: BorderRadius.circular(6),
                       border: Border.all(color: const Color(0xFF38BDF8)),
                     ),
@@ -247,21 +243,21 @@ class _FusedCompassMapWidgetState extends State<FusedCompassMapWidget> {
             ),
           ),
 
-          // 4. Bottom-Left GPS Readout
+          // 3. Bottom-Left GPS Readout
           Positioned(
             bottom: 8,
             left: 8,
             child: Container(
               padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
               decoration: BoxDecoration(
-                color: const Color(0xCC0F172A),
+                color: const Color(0xD90F172A),
                 borderRadius: BorderRadius.circular(5),
                 border: Border.all(color: const Color(0xFF334155)),
               ),
               child: Text(
                 '📍 ${att.lat.toStringAsFixed(4)}°, ${att.lon.toStringAsFixed(4)}°  |  Alt ${att.altM.toStringAsFixed(0)} m  |  Zoom $_zoom',
                 style: const TextStyle(
-                  color: Color(0xFFCBD5E1),
+                  color: Color(0xFFF8FAFC),
                   fontSize: 10,
                   fontWeight: FontWeight.w600,
                 ),
@@ -269,7 +265,7 @@ class _FusedCompassMapWidgetState extends State<FusedCompassMapWidget> {
             ),
           ),
 
-          // 5. Right-Side Map & Overlay Controls (Zoom +/-, Follow, Footprints, SkyDome)
+          // 4. Right-Side Map & Overlay Controls (Zoom +/-, Follow, Footprints, SkyDome)
           Positioned(
             bottom: 8,
             right: 8,
@@ -278,7 +274,7 @@ class _FusedCompassMapWidgetState extends State<FusedCompassMapWidget> {
               children: [
                 _buildMiniMapBtn(
                   icon: Icons.radar,
-                  tooltip: 'Afficher/Masquer Dôme Boussole',
+                  tooltip: 'Afficher/Masquer Boussole Skyview',
                   active: _showSkyDomeOverlay,
                   onTap: () => setState(() => _showSkyDomeOverlay = !_showSkyDomeOverlay),
                 ),
@@ -332,7 +328,7 @@ class _FusedCompassMapWidgetState extends State<FusedCompassMapWidget> {
         width: 30,
         height: 30,
         decoration: BoxDecoration(
-          color: active ? const Color(0xFF0284C7) : const Color(0xD91E293B),
+          color: active ? const Color(0xFF0284C7) : const Color(0xE60F172A),
           borderRadius: BorderRadius.circular(6),
           border: Border.all(
             color: active ? const Color(0xFF38BDF8) : const Color(0xFF475569),
@@ -343,6 +339,8 @@ class _FusedCompassMapWidgetState extends State<FusedCompassMapWidget> {
     );
   }
 
+  /// Renders bright, clear OpenStreetMap tiles (slightly softened to 88% luminance
+  /// so map details, roads, and coastlines are completely legible underneath the compass).
   Widget _buildOsmTileGrid(double width, double height) {
     final cPx = _latLonToWorldPx(_panCenterLat, _panCenterLon, _zoom);
     final cx = width / 2.0;
@@ -374,10 +372,10 @@ class _FusedCompassMapWidgetState extends State<FusedCompassMapWidget> {
             height: 256,
             child: ColorFiltered(
               colorFilter: const ColorFilter.matrix(<double>[
-                0.28, 0, 0, 0, 0,
-                0, 0.35, 0, 0, 0,
-                0, 0, 0.48, 0, 0,
-                0, 0, 0, 0.72, 0,
+                0.85, 0, 0, 0, 0,
+                0, 0.88, 0, 0, 0,
+                0, 0, 0.92, 0, 0,
+                0, 0, 0, 1.0, 0,
               ]),
               child: Image.network(
                 url,
@@ -445,34 +443,15 @@ class _FusedCompassMapPainter extends CustomPainter {
 
   @override
   void paint(Canvas canvas, Size size) {
-    // 1. Subtle Graticule Grid (always visible offline or online)
-    final gridPaint = Paint()
-      ..color = const Color(0x2838BDF8)
-      ..strokeWidth = 0.8;
-
-    for (double lat = -60; lat <= 75; lat += 15) {
-      final pt = _geoToScreen(lat, centerLon, size);
-      if (pt.$2 >= 0 && pt.$2 <= size.height) {
-        canvas.drawLine(Offset(0, pt.$2), Offset(size.width, pt.$2), gridPaint);
-      }
-    }
-    for (double lon = -180; lon <= 180; lon += 15) {
-      final pt = _geoToScreen(centerLat, lon, size);
-      if (pt.$1 >= 0 && pt.$1 <= size.width) {
-        canvas.drawLine(Offset(pt.$1, 0), Offset(pt.$1, size.height), gridPaint);
-      }
-    }
-
     final acScreen = _geoToScreen(attitude.lat, attitude.lon, size);
     final acOffset = Offset(acScreen.$1, acScreen.$2);
 
-    // 2. Draw Satellite Footprints on Map
+    // 1. Draw Satellite Footprints on Map
     if (showFootprints) {
       for (final fp in footprints) {
         final satScreen = _geoToScreen(fp.lat, fp.lon, size);
         final satOffset = Offset(satScreen.$1, satScreen.$2);
 
-        // Draw geodesic coverage circle if covering observer or zoomed out
         if (fp.coversObserver || zoom <= 6) {
           final path = Path();
           const int nPts = 28;
@@ -503,28 +482,27 @@ class _FusedCompassMapPainter extends CustomPainter {
           final fillPaint = Paint()
             ..style = PaintingStyle.fill
             ..color = fp.coversObserver
-                ? const Color(0x1F10B981)
-                : const Color(0x0E38BDF8);
+                ? const Color(0x18059669)
+                : const Color(0x0A0284C7);
           final borderPaint = Paint()
             ..style = PaintingStyle.stroke
-            ..strokeWidth = fp.coversObserver ? 1.4 : 0.7
+            ..strokeWidth = fp.coversObserver ? 1.5 : 0.8
             ..color = fp.coversObserver
-                ? const Color(0x9910B981)
-                : const Color(0x4438BDF8);
+                ? const Color(0xAA059669)
+                : const Color(0x550284C7);
 
           canvas.drawPath(path, fillPaint);
           canvas.drawPath(path, borderPaint);
         }
 
-        // Sub-satellite dot on map
         if (satOffset.dx >= -20 &&
             satOffset.dx <= size.width + 20 &&
             satOffset.dy >= -20 &&
             satOffset.dy <= size.height + 20) {
           if (fp.coversObserver) {
             final linkPaint = Paint()
-              ..color = const Color(0x6610B981)
-              ..strokeWidth = 1.0;
+              ..color = const Color(0x77059669)
+              ..strokeWidth = 1.2;
             canvas.drawLine(acOffset, satOffset, linkPaint);
           }
           canvas.drawCircle(
@@ -532,14 +510,14 @@ class _FusedCompassMapPainter extends CustomPainter {
             fp.coversObserver ? 4.0 : 2.5,
             Paint()
               ..color = fp.coversObserver
-                  ? const Color(0xFF10B981)
-                  : const Color(0xFF38BDF8),
+                  ? const Color(0xFF059669)
+                  : const Color(0xFF0284C7),
           );
         }
       }
     }
 
-    // 3. Draw Flight GPS Breadcrumb Trail
+    // 2. Draw Flight GPS Breadcrumb Trail
     if (gpsTrail.length > 1) {
       final trailPath = Path();
       for (int i = 0; i < gpsTrail.length; i++) {
@@ -554,42 +532,60 @@ class _FusedCompassMapPainter extends CustomPainter {
         trailPath,
         Paint()
           ..style = PaintingStyle.stroke
-          ..strokeWidth = 2.0
-          ..color = const Color(0xCCF59E0B),
+          ..strokeWidth = 2.5
+          ..color = const Color(0xFFEA580C),
       );
     }
 
-    // 4. Fused 360° Compass Rose & Skyview Satellite Dome Centered on Helicopter
+    // 3. Fused 360° Compass Rose & Skyview Satellite Dome Centered on Helicopter
+    // NO dark background fill so the underlying map remains 100% clear!
     final domeRadius = (math.min(size.width, size.height) * 0.37).clamp(85.0, 175.0);
     if (showSkyDomeOverlay) {
       _drawFusedCompassAndSkyDome(canvas, acOffset, domeRadius);
     }
 
-    // 5. Draw Helicopter Icon at Center oriented by real Heading
+    // 4. Draw Helicopter Icon at Center oriented by real Heading
     _drawHelicopterSymbol(canvas, acOffset, attitude.headingDeg, attitude.gpsTrackDeg);
   }
 
   void _drawFusedCompassAndSkyDome(Canvas canvas, Offset center, double rMax) {
-    // Translucent dark radar backing so compass & satellites stand out clearly over map
-    final bgPaint = Paint()
-      ..style = PaintingStyle.fill
-      ..color = const Color(0x780B1120);
-    canvas.drawCircle(center, rMax, bgPaint);
+    // Ultra-light 8% tint just to give subtle contrast without hiding map streets
+    canvas.drawCircle(
+      center,
+      rMax,
+      Paint()
+        ..style = PaintingStyle.fill
+        ..color = const Color(0x140F172A),
+    );
 
-    // Outer Horizon Compass Ring (0° Elevation)
-    final rimPaint = Paint()
-      ..style = PaintingStyle.stroke
-      ..strokeWidth = 1.8
-      ..color = const Color(0xCC38BDF8);
-    canvas.drawCircle(center, rMax, rimPaint);
+    // Outer Horizon Compass Ring (0° Elevation) with dark halo for contrast over light maps
+    canvas.drawCircle(
+      center,
+      rMax,
+      Paint()
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 3.5
+        ..color = const Color(0x880F172A),
+    );
+    canvas.drawCircle(
+      center,
+      rMax,
+      Paint()
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 1.8
+        ..color = const Color(0xFF0284C7),
+    );
 
     // 30° Elevation Ring
     final r30 = rMax * (1.0 - 30.0 / 90.0);
-    final ringPaint = Paint()
-      ..style = PaintingStyle.stroke
-      ..strokeWidth = 1.0
-      ..color = const Color(0x6694A3B8);
-    canvas.drawCircle(center, r30, ringPaint);
+    canvas.drawCircle(
+      center,
+      r30,
+      Paint()
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 1.2
+        ..color = const Color(0x880F172A),
+    );
 
     // 60° Main Rotor Blade Sweep Zone
     final r60 = rMax * (1.0 - 60.0 / 90.0);
@@ -598,55 +594,54 @@ class _FusedCompassMapPainter extends CustomPainter {
       r60,
       Paint()
         ..style = PaintingStyle.fill
-        ..color = const Color(0x24F59E0B),
+        ..color = const Color(0x1AF59E0B),
     );
     canvas.drawCircle(
       center,
       r60,
       Paint()
         ..style = PaintingStyle.stroke
-        ..strokeWidth = 1.0
-        ..color = const Color(0x99F59E0B),
+        ..strokeWidth = 1.4
+        ..color = const Color(0xFFD97706),
     );
 
-    // Tail Boom Obstruction Sector (160°..200° relative to helicopter nose, El < 25°)
+    // Tail Boom Obstruction Sector (160°..200° relative to helicopter nose)
     final tailAzRad = ((attitude.headingDeg + 180.0 - 90.0) * math.pi / 180.0);
     const tailSpanRad = 40.0 * math.pi / 180.0;
-    final tailPaint = Paint()
-      ..style = PaintingStyle.fill
-      ..color = const Color(0x38EF4444);
     canvas.drawArc(
       Rect.fromCircle(center: center, radius: rMax),
       tailAzRad - tailSpanRad / 2.0,
       tailSpanRad,
       true,
-      tailPaint,
+      Paint()
+        ..style = PaintingStyle.fill
+        ..color = const Color(0x26EF4444),
     );
 
     // Compass Degree Ticks & Cardinal Labels (North-Up Reference)
     for (int deg = 0; deg < 360; deg += 10) {
       final rad = (deg - 90) * math.pi / 180.0;
       final isMajor = deg % 30 == 0;
-      final innerR = rMax - (isMajor ? 8.0 : 4.0);
+      final innerR = rMax - (isMajor ? 9.0 : 4.5);
       final p1 = Offset(center.dx + innerR * math.cos(rad), center.dy + innerR * math.sin(rad));
       final p2 = Offset(center.dx + rMax * math.cos(rad), center.dy + rMax * math.sin(rad));
       canvas.drawLine(
         p1,
         p2,
         Paint()
-          ..color = isMajor ? const Color(0xCCCBD5E1) : const Color(0x6694A3B8)
-          ..strokeWidth = isMajor ? 1.4 : 0.8,
+          ..color = isMajor ? const Color(0xEE0F172A) : const Color(0x880F172A)
+          ..strokeWidth = isMajor ? 2.0 : 1.0,
       );
     }
 
-    _drawText(canvas, 'N', Offset(center.dx, center.dy - rMax - 10),
-        color: const Color(0xFF38BDF8), fontSize: 11, bold: true);
-    _drawText(canvas, 'E', Offset(center.dx + rMax + 10, center.dy),
-        color: const Color(0xFFCBD5E1), fontSize: 10, bold: true);
-    _drawText(canvas, 'S', Offset(center.dx, center.dy + rMax + 10),
-        color: const Color(0xFFCBD5E1), fontSize: 10, bold: true);
-    _drawText(canvas, 'W', Offset(center.dx - rMax - 10, center.dy),
-        color: const Color(0xFFCBD5E1), fontSize: 10, bold: true);
+    _drawHaloText(canvas, 'N', Offset(center.dx, center.dy - rMax - 11),
+        color: const Color(0xFF38BDF8), fontSize: 12);
+    _drawHaloText(canvas, 'E', Offset(center.dx + rMax + 11, center.dy),
+        color: Colors.white, fontSize: 11);
+    _drawHaloText(canvas, 'S', Offset(center.dx, center.dy + rMax + 11),
+        color: Colors.white, fontSize: 11);
+    _drawHaloText(canvas, 'W', Offset(center.dx - rMax - 11, center.dy),
+        color: Colors.white, fontSize: 11);
 
     // Heading Line (Aircraft Nose Vector to Compass Rim)
     final hdgRad = (attitude.headingDeg - 90.0) * math.pi / 180.0;
@@ -658,8 +653,8 @@ class _FusedCompassMapPainter extends CustomPainter {
       center,
       hdgTip,
       Paint()
-        ..color = const Color(0xAA38BDF8)
-        ..strokeWidth = 1.5,
+        ..color = const Color(0xFF0284C7)
+        ..strokeWidth = 2.0,
     );
 
     // Plot Visible Satellites in Skyview Dome (Azimuth / Elevation)
@@ -674,42 +669,41 @@ class _FusedCompassMapPainter extends CustomPainter {
 
       final isPrimary = sat.name == primaryName;
       final Color satColor = sat.isMasked
-          ? const Color(0xFFEF4444)
-          : (sat.inRotorZone ? const Color(0xFFF59E0B) : const Color(0xFF10B981));
+          ? const Color(0xFFDC2626)
+          : (sat.inRotorZone ? const Color(0xFFD97706) : const Color(0xFF059669));
 
       if (isPrimary) {
         canvas.drawLine(
           center,
           satPt,
           Paint()
-            ..color = const Color(0xFF38BDF8)
-            ..strokeWidth = 2.0,
+            ..color = const Color(0xFF059669)
+            ..strokeWidth = 2.4,
         );
       }
 
       canvas.drawCircle(
         satPt,
-        isPrimary ? 6.0 : 4.2,
+        isPrimary ? 6.5 : 4.5,
         Paint()..color = satColor,
       );
       canvas.drawCircle(
         satPt,
-        isPrimary ? 6.0 : 4.2,
+        isPrimary ? 6.5 : 4.5,
         Paint()
           ..style = PaintingStyle.stroke
-          ..strokeWidth = 1.2
+          ..strokeWidth = 1.5
           ..color = Colors.white,
       );
 
       if (isPrimary || visibleSatellites.length <= 8) {
         final shortName = sat.name.replaceAll('STARLINK-', 'SL-').replaceAll('ONEWEB-', 'OW-');
-        _drawText(
+        _drawHaloText(
           canvas,
           '$shortName (${sat.elevationDeg.round()}°)',
           Offset(satPt.dx + 8, satPt.dy - 7),
-          color: isPrimary ? Colors.white : const Color(0xFFCBD5E1),
-          fontSize: isPrimary ? 9.5 : 8.5,
-          bold: isPrimary,
+          color: Colors.white,
+          fontSize: isPrimary ? 10.0 : 8.5,
           alignLeft: true,
         );
       }
@@ -718,7 +712,6 @@ class _FusedCompassMapPainter extends CustomPainter {
 
   void _drawHelicopterSymbol(
       Canvas canvas, Offset center, double headingDeg, double gpsTrackDeg) {
-    // Draw GPS Track vector if aircraft is moving
     if (attitude.groundSpeedKmh > 3.0) {
       final trkRad = (gpsTrackDeg - 90.0) * math.pi / 180.0;
       final trkEnd = Offset(
@@ -729,8 +722,8 @@ class _FusedCompassMapPainter extends CustomPainter {
         center,
         trkEnd,
         Paint()
-          ..color = const Color(0xCCFBBF24)
-          ..strokeWidth = 2.0,
+          ..color = const Color(0xFFEA580C)
+          ..strokeWidth = 2.2,
       );
     }
 
@@ -738,17 +731,15 @@ class _FusedCompassMapPainter extends CustomPainter {
     canvas.translate(center.dx, center.dy);
     canvas.rotate(headingDeg * math.pi / 180.0);
 
-    // Rotor disk circle
     canvas.drawCircle(
       Offset.zero,
       18,
       Paint()
         ..style = PaintingStyle.stroke
-        ..strokeWidth = 1.2
-        ..color = const Color(0xAA38BDF8),
+        ..strokeWidth = 1.4
+        ..color = const Color(0xFF0F172A),
     );
 
-    // Helicopter fuselage silhouette
     final body = Path()
       ..moveTo(0, -15)
       ..lineTo(4.5, -6)
@@ -762,23 +753,21 @@ class _FusedCompassMapPainter extends CustomPainter {
       ..lineTo(-4.5, -6)
       ..close();
 
-    canvas.drawPath(body, Paint()..color = const Color(0xFF0EA5E9));
+    canvas.drawPath(body, Paint()..color = const Color(0xFF0284C7));
     canvas.drawPath(
       body,
       Paint()
         ..style = PaintingStyle.stroke
-        ..strokeWidth = 1.2
+        ..strokeWidth = 1.4
         ..color = Colors.white,
     );
 
-    // Rotor blades cross
     final bladePaint = Paint()
-      ..color = const Color(0xFFE2E8F0)
-      ..strokeWidth = 1.5;
+      ..color = const Color(0xFF0F172A)
+      ..strokeWidth = 1.8;
     canvas.drawLine(const Offset(-16, 0), const Offset(16, 0), bladePaint);
     canvas.drawLine(const Offset(0, -16), const Offset(0, 16), bladePaint);
 
-    // Antenna roof marker
     canvas.drawCircle(
       const Offset(0, -1),
       2.5,
@@ -788,13 +777,13 @@ class _FusedCompassMapPainter extends CustomPainter {
     canvas.restore();
   }
 
-  void _drawText(
+  /// Draws text with a dark pill background halo so it is always legible over bright map streets.
+  void _drawHaloText(
     Canvas canvas,
     String text,
     Offset pos, {
     Color color = Colors.white,
     double fontSize = 10,
-    bool bold = false,
     bool alignLeft = false,
   }) {
     final tp = TextPainter(
@@ -803,7 +792,7 @@ class _FusedCompassMapPainter extends CustomPainter {
         style: TextStyle(
           color: color,
           fontSize: fontSize,
-          fontWeight: bold ? FontWeight.bold : FontWeight.normal,
+          fontWeight: FontWeight.bold,
         ),
       ),
       textDirection: TextDirection.ltr,
@@ -812,10 +801,15 @@ class _FusedCompassMapPainter extends CustomPainter {
     final offset = alignLeft
         ? Offset(pos.dx, pos.dy - tp.height / 2)
         : Offset(pos.dx - tp.width / 2, pos.dy - tp.height / 2);
+
+    final bgRect = RRect.fromRectAndRadius(
+      Rect.fromLTWH(offset.dx - 3, offset.dy - 1, tp.width + 6, tp.height + 2),
+      const Radius.circular(3),
+    );
+    canvas.drawRRect(bgRect, Paint()..color = const Color(0xB80F172A));
     tp.paint(canvas, offset);
   }
 
   @override
   bool shouldRepaint(covariant _FusedCompassMapPainter oldDelegate) => true;
 }
-

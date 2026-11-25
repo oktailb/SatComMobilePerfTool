@@ -35,10 +35,12 @@ class _CockpitHomeScreenState extends State<CockpitHomeScreen> {
   final TextEditingController _customServerCtrl =
       TextEditingController(text: '89.187.160.1');
   BandwidthPreset _selectedBandwidth = BandwidthPreset.fromId('100M');
-  TestPhaseMode _selectedMode = TestPhaseMode.udpDownload;
-  int _selectedDurationSec = 10; // 10s, 30s, 60s, 120s, 0 (Continu)
 
-  String _statusBanner = 'Prêt — Acquisition capteurs passive';
+  // By default, AUTO 4-Mode Time-Division Multiplexing is enabled so the Flight Test Engineer
+  // does not have to guess between UDP/TCP or UP/DOWN.
+  bool _autoCycleFourModes = true;
+  TestPhaseMode _selectedMode = TestPhaseMode.udpDownload;
+
   bool? _serverOnline;
 
   Timer? _orbitalAndRecordTimer;
@@ -51,13 +53,45 @@ class _CockpitHomeScreenState extends State<CockpitHomeScreen> {
     _initServices();
   }
 
+  void _showToast(String message, {int durationMs = 2200}) {
+    if (!mounted) return;
+    final messenger = ScaffoldMessenger.maybeOf(context);
+    if (messenger == null) return;
+    messenger.hideCurrentSnackBar();
+    messenger.showSnackBar(
+      SnackBar(
+        content: Text(
+          message,
+          style: const TextStyle(
+            color: Colors.white,
+            fontSize: 12,
+            fontWeight: FontWeight.w600,
+          ),
+        ),
+        behavior: SnackBarBehavior.floating,
+        backgroundColor: const Color(0xE61E293B),
+        duration: Duration(milliseconds: durationMs),
+        margin: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(8),
+          side: const BorderSide(color: Color(0xFF38BDF8), width: 1),
+        ),
+      ),
+    );
+  }
+
   Future<void> _initServices() async {
     try {
       await WakelockPlus.enable();
     } catch (_) {}
 
+    // 1. Load local/cached TLE immediately for instant startup
     await _orbitalService.loadConstellation(_selectedConstellation);
     _recomputeOrbits();
+
+    // 2. Automatically trigger online CelesTrak TLE refresh at startup in background
+    _autoRefreshTleInBackground(_selectedConstellation);
 
     await _sensorsService.start();
     _attSub = _sensorsService.attitudeStream.listen((att) {
@@ -71,7 +105,7 @@ class _CockpitHomeScreenState extends State<CockpitHomeScreen> {
       bandwidth: _selectedBandwidth,
     );
     _netService.startPingMonitor();
-    _probeCurrentServer();
+    _probeCurrentServer(silent: true);
 
     _netSub = _netService.metricStream.listen((m) {
       if (!mounted) return;
@@ -102,6 +136,25 @@ class _CockpitHomeScreenState extends State<CockpitHomeScreen> {
     });
   }
 
+  Future<void> _autoRefreshTleInBackground(String constellation, {bool showStartToast = false}) async {
+    if (showStartToast) {
+      _showToast('Synchronisation TLE $constellation (CelesTrak)...', durationMs: 1500);
+    }
+    final cnt = await _orbitalService.loadConstellation(
+      constellation,
+      forceOnlineUpdate: true,
+    );
+    _recomputeOrbits();
+    if (mounted) {
+      final isOnline = _orbitalService.wasRefreshedOnlineThisSession(constellation);
+      _showToast(
+        isOnline
+            ? '🛰️ TLE $constellation mis à jour en ligne ($cnt satellites)'
+            : '🛰️ TLE $constellation chargé depuis le cache ($cnt satellites)',
+      );
+    }
+  }
+
   void _recomputeOrbits() {
     final res = _orbitalService.computeSkyAndFootprints(
       lat: _attitude.lat,
@@ -120,14 +173,16 @@ class _CockpitHomeScreenState extends State<CockpitHomeScreen> {
     }
   }
 
-  Future<void> _probeCurrentServer() async {
+  Future<void> _probeCurrentServer({bool silent = false}) async {
     setState(() => _serverOnline = null);
     final res = await _netService.probeServer(hostPort: _customServerCtrl.text);
     if (mounted) {
       setState(() {
         _serverOnline = res.$1;
-        _statusBanner = res.$3;
       });
+      if (!silent) {
+        _showToast('Serveur ${_customServerCtrl.text} : ${res.$3}');
+      }
     }
   }
 
@@ -135,95 +190,62 @@ class _CockpitHomeScreenState extends State<CockpitHomeScreen> {
     if (newConst == null) return;
     setState(() {
       _selectedConstellation = newConst;
-      _statusBanner = 'Chargement TLE $newConst...';
     });
     final cnt = await _orbitalService.loadConstellation(newConst);
     _recomputeOrbits();
-    if (mounted) {
-      setState(() {
-        _statusBanner = '$newConst chargé ($cnt satellites)';
-      });
-    }
-  }
-
-  Future<void> _onStartSingleSelectedMode() async {
-    _netService.configureTarget(
-      hostPort: _customServerCtrl.text,
-      bandwidth: _selectedBandwidth,
-    );
-
-    bool autoStartedRec = false;
-    if (!_recorderService.isRecording) {
-      _recorderService.startSession(
-        tag: 'Vol_${_selectedConstellation}_${_selectedMode.code}',
-      );
-      autoStartedRec = true;
-    }
-
-    await _netService.runSingleMode(
-      mode: _selectedMode,
-      durationSeconds: _selectedDurationSec,
-      bandwidth: _selectedBandwidth,
-      onStatusUpdate: (s) {
-        if (mounted) setState(() => _statusBanner = s);
-      },
-    );
-
-    if (autoStartedRec && _recorderService.isRecording) {
-      final paths = await _recorderService.stopAndExport();
-      if (mounted && paths.$1 != null) {
-        final fileName = paths.$1!.split('/').last;
-        setState(() => _statusBanner = 'Enregistré : $fileName');
-      }
-    }
-  }
-
-  Future<void> _onStartFourModesSequentialSuite() async {
-    _netService.configureTarget(
-      hostPort: _customServerCtrl.text,
-      bandwidth: _selectedBandwidth,
-    );
-
-    bool autoStartedRec = false;
-    if (!_recorderService.isRecording) {
-      _recorderService.startSession(
-        tag: 'Vol_Suite4Modes_$_selectedConstellation',
-      );
-      autoStartedRec = true;
-    }
-
-    final phaseDur = _selectedDurationSec <= 0 ? 10 : _selectedDurationSec;
-    await _netService.runSequentialFourModes(
-      phaseDurationSeconds: phaseDur,
-      bandwidth: _selectedBandwidth,
-      onStatusUpdate: (s) {
-        if (mounted) setState(() => _statusBanner = s);
-      },
-    );
-
-    if (autoStartedRec && _recorderService.isRecording) {
-      final paths = await _recorderService.stopAndExport();
-      if (mounted && paths.$1 != null) {
-        final fileName = paths.$1!.split('/').last;
-        setState(() => _statusBanner = 'Suite 4 modes sauvée : $fileName');
-      }
-    }
-  }
-
-  Future<void> _onToggleManualRecord() async {
-    if (_recorderService.isRecording) {
-      final paths = await _recorderService.stopAndExport();
-      if (mounted) {
-        final fileName = paths.$1?.split('/').last ?? 'Session vide';
-        setState(() => _statusBanner = 'Enregistrement brut exporté : $fileName');
-      }
+    if (!_orbitalService.wasRefreshedOnlineThisSession(newConst)) {
+      await _autoRefreshTleInBackground(newConst, showStartToast: true);
     } else {
-      setState(() {
-        _recorderService.startSession(
-          tag: 'Vol_Continu_$_selectedConstellation',
-        );
-        _statusBanner = 'Enregistrement brut continu actif (1 Hz)...';
-      });
+      _showToast('🛰️ $newConst actif ($cnt satellites)');
+    }
+  }
+
+  /// Single unified START / STOP action:
+  /// - START: launches either the transparent AUTO 4-Mode cycle (3s slices in continuous loop)
+  ///   or the specific chosen mode, AND records all 78 raw telemetry columns at 1 Hz.
+  /// - STOP: stops the network stream, exports & compresses CSV+JSON into `.tar.gz`.
+  Future<void> _onToggleStartStop() async {
+    if (_netService.isRunning) {
+      _netService.stopTest();
+      return;
+    }
+
+    _netService.configureTarget(
+      hostPort: _customServerCtrl.text,
+      bandwidth: _selectedBandwidth,
+    );
+
+    final modeTag = _autoCycleFourModes ? 'AUTO_4MODES' : _selectedMode.code;
+    _recorderService.startSession(
+      tag: 'Vol_${_selectedConstellation}_$modeTag',
+    );
+    _showToast('▶ Enregistrement démarré ($modeTag • ${_selectedBandwidth.id})');
+
+    if (_autoCycleFourModes) {
+      await _netService.runContinuousAutoCycleFourModes(
+        bandwidth: _selectedBandwidth,
+        sliceSeconds: 3,
+      );
+    } else {
+      await _netService.runSingleMode(
+        mode: _selectedMode,
+        durationSeconds: 0,
+        bandwidth: _selectedBandwidth,
+      );
+    }
+
+    if (_recorderService.isRecording) {
+      final tarGzPath = await _recorderService.stopAndExportCompressed();
+      if (mounted) {
+        if (tarGzPath != null) {
+          final fileName = tarGzPath.split('/').last;
+          final kb = (_recorderService.lastCompressedBytes / 1024.0).toStringAsFixed(1);
+          _showToast('✅ Archive sauvée : $fileName ($kb Ko)', durationMs: 3200);
+        } else {
+          _showToast('⏹ Test arrêté');
+        }
+        setState(() {});
+      }
     }
   }
 
@@ -250,11 +272,11 @@ class _CockpitHomeScreenState extends State<CockpitHomeScreen> {
           padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
           child: Column(
             children: [
-              // 1. Top Cockpit Header Bar: Constellation + Raw Recording + Share
+              // 1. Top Cockpit Header Bar: Constellation + Refresh TLE + Export (.tar.gz)
               _buildTopHeader(isRec),
               const SizedBox(height: 6),
 
-              // 2. Main Unified View: 2D Map + 360° Compass & Skyview Dome
+              // 2. Main Unified View: Bright 2D Map + Transparent 360° Compass & Skyview Dome
               Expanded(
                 child: FusedCompassMapWidget(
                   attitude: _attitude,
@@ -264,21 +286,11 @@ class _CockpitHomeScreenState extends State<CockpitHomeScreen> {
                   isBenchmarkRunning: isRunning,
                   onCalibrateTare: () {
                     _sensorsService.calibratePitchRollTare();
-                    ScaffoldMessenger.of(context).showSnackBar(
-                      const SnackBar(
-                        content: Text('Tare 0° appliquée (compensation support cabine)'),
-                        duration: Duration(seconds: 2),
-                      ),
-                    );
+                    _showToast('🎯 Tare 0° appliquée (compensation support cabine)');
                   },
                   onResetTare: () {
                     _sensorsService.resetTare();
-                    ScaffoldMessenger.of(context).showSnackBar(
-                      const SnackBar(
-                        content: Text('Tare réinitialisée (valeurs brutes capteurs)'),
-                        duration: Duration(seconds: 2),
-                      ),
-                    );
+                    _showToast('🎯 Tare réinitialisée (valeurs brutes capteurs)');
                   },
                 ),
               ),
@@ -288,7 +300,7 @@ class _CockpitHomeScreenState extends State<CockpitHomeScreen> {
               _buildMetricsStrip(),
               const SizedBox(height: 6),
 
-              // 4. Bottom Thumb-Friendly Control Deck (Server, Bandwidth 10K-10G, 4 Modes)
+              // 4. Bottom Control Deck (Server, 10K-10G ComboBox, AUTO / 4 Modes + Unified START/STOP)
               _buildBottomControlDeck(isRunning),
             ],
           ),
@@ -298,8 +310,10 @@ class _CockpitHomeScreenState extends State<CockpitHomeScreen> {
   }
 
   Widget _buildTopHeader(bool isRec) {
+    final hasArchive = _recorderService.lastExportedTarGzPath != null;
+
     return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
       decoration: BoxDecoration(
         color: const Color(0xFF0F172A),
         borderRadius: BorderRadius.circular(8),
@@ -309,7 +323,6 @@ class _CockpitHomeScreenState extends State<CockpitHomeScreen> {
         children: [
           const Icon(Icons.satellite_alt, color: Color(0xFF38BDF8), size: 18),
           const SizedBox(width: 6),
-          // Constellation Selector
           DropdownButtonHideUnderline(
             child: DropdownButton<String>(
               value: _selectedConstellation,
@@ -317,7 +330,7 @@ class _CockpitHomeScreenState extends State<CockpitHomeScreen> {
               style: const TextStyle(
                 color: Color(0xFFF8FAFC),
                 fontWeight: FontWeight.bold,
-                fontSize: 12.5,
+                fontSize: 13,
               ),
               items: const ['Starlink', 'OneWeb', 'Iridium NEXT', 'GPS (NAVSTAR)']
                   .map((c) => DropdownMenuItem(value: c, child: Text(c)))
@@ -325,76 +338,55 @@ class _CockpitHomeScreenState extends State<CockpitHomeScreen> {
               onChanged: _onConstellationChanged,
             ),
           ),
+          const SizedBox(width: 2),
           IconButton(
             visualDensity: VisualDensity.compact,
             padding: EdgeInsets.zero,
-            constraints: const BoxConstraints(minWidth: 28, minHeight: 28),
-            tooltip: 'Mettre à jour TLE en ligne (CelesTrak)',
-            icon: const Icon(Icons.sync, color: Color(0xFF38BDF8), size: 16),
-            onPressed: () async {
-              setState(() => _statusBanner = 'Mise à jour TLE CelesTrak...');
-              final cnt = await _orbitalService.loadConstellation(
-                _selectedConstellation,
-                forceOnlineUpdate: true,
-              );
-              _recomputeOrbits();
-              if (mounted) {
-                setState(() => _statusBanner = 'TLE mis à jour ($cnt sats)');
-              }
-            },
+            constraints: const BoxConstraints(minWidth: 30, minHeight: 30),
+            tooltip: 'Rafraîchir les TLE en ligne (CelesTrak)',
+            icon: const Icon(Icons.sync, color: Color(0xFF38BDF8), size: 17),
+            onPressed: () => _autoRefreshTleInBackground(
+              _selectedConstellation,
+              showStartToast: true,
+            ),
           ),
           const Spacer(),
-          // Raw Flight Recorder Toggle Button
+          // Always-visible Export / Share (.tar.gz) button on the right
           InkWell(
-            onTap: _onToggleManualRecord,
+            onTap: () async {
+              final ok = await _recorderService.shareLastSessionFiles();
+              if (!ok && mounted) {
+                _showToast('Aucune session terminée à partager. Lancez START puis STOP d\'abord.');
+              }
+            },
             child: Container(
-              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
               decoration: BoxDecoration(
-                color: isRec ? const Color(0xFFDC2626) : const Color(0xFF334155),
+                color: hasArchive ? const Color(0xFF0284C7) : const Color(0xFF1E293B),
                 borderRadius: BorderRadius.circular(6),
+                border: Border.all(
+                  color: hasArchive ? const Color(0xFF38BDF8) : const Color(0xFF475569),
+                ),
               ),
               child: Row(
                 mainAxisSize: MainAxisSize.min,
                 children: [
                   Icon(
-                    isRec ? Icons.stop_circle : Icons.fiber_manual_record,
-                    color: Colors.white,
-                    size: 14,
+                    Icons.ios_share,
+                    color: hasArchive ? Colors.white : const Color(0xFF38BDF8),
+                    size: 15,
                   ),
-                  const SizedBox(width: 4),
+                  const SizedBox(width: 5),
                   Text(
-                    isRec ? 'REC (${_recorderService.sampleCount})' : 'REC BRUT',
-                    style: const TextStyle(
-                      color: Colors.white,
+                    'Exporter .tar.gz',
+                    style: TextStyle(
+                      color: hasArchive ? Colors.white : const Color(0xFF38BDF8),
+                      fontSize: 11.5,
                       fontWeight: FontWeight.bold,
-                      fontSize: 11,
                     ),
                   ),
                 ],
               ),
-            ),
-          ),
-          const SizedBox(width: 6),
-          // Share / Export CSV & JSON to PC
-          InkWell(
-            onTap: () async {
-              final ok = await _recorderService.shareLastSessionFiles();
-              if (!ok && mounted) {
-                ScaffoldMessenger.of(context).showSnackBar(
-                  const SnackBar(
-                    content: Text('Aucun fichier terminé à partager. Lancez un test ou REC d\'abord.'),
-                  ),
-                );
-              }
-            },
-            child: Container(
-              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 5),
-              decoration: BoxDecoration(
-                color: const Color(0xFF1E293B),
-                borderRadius: BorderRadius.circular(6),
-                border: Border.all(color: const Color(0xFF475569)),
-              ),
-              child: const Icon(Icons.ios_share, color: Color(0xFF38BDF8), size: 16),
             ),
           ),
         ],
@@ -417,7 +409,6 @@ class _CockpitHomeScreenState extends State<CockpitHomeScreen> {
       ),
       child: Row(
         children: [
-          // Throughput in Kbps
           Expanded(
             flex: 4,
             child: Column(
@@ -458,7 +449,6 @@ class _CockpitHomeScreenState extends State<CockpitHomeScreen> {
               ],
             ),
           ),
-          // RTT & Jitter
           Expanded(
             flex: 3,
             child: Column(
@@ -488,7 +478,6 @@ class _CockpitHomeScreenState extends State<CockpitHomeScreen> {
               ],
             ),
           ),
-          // Packet Loss & Retrans
           Expanded(
             flex: 3,
             child: Column(
@@ -518,7 +507,6 @@ class _CockpitHomeScreenState extends State<CockpitHomeScreen> {
               ],
             ),
           ),
-          // Mini Sparkline
           SizedBox(
             width: 65,
             height: 34,
@@ -532,6 +520,13 @@ class _CockpitHomeScreenState extends State<CockpitHomeScreen> {
   }
 
   Widget _buildBottomControlDeck(bool isRunning) {
+    const fteSubtitles = {
+      TestPhaseMode.udpDownload: 'Réception RF',
+      TestPhaseMode.udpUpload: 'Émission RF',
+      TestPhaseMode.tcpDownload: 'DL Fichier/Web',
+      TestPhaseMode.tcpUpload: 'UL Vidéo/Data',
+    };
+
     return Container(
       padding: const EdgeInsets.all(9),
       decoration: BoxDecoration(
@@ -621,7 +616,7 @@ class _CockpitHomeScreenState extends State<CockpitHomeScreen> {
               ),
               const SizedBox(width: 5),
               InkWell(
-                onTap: isRunning ? null : _probeCurrentServer,
+                onTap: isRunning ? null : () => _probeCurrentServer(silent: false),
                 child: Container(
                   height: 34,
                   padding: const EdgeInsets.symmetric(horizontal: 8),
@@ -637,20 +632,19 @@ class _CockpitHomeScreenState extends State<CockpitHomeScreen> {
           ),
           const SizedBox(height: 7),
 
-          // Row 2: Bandwidth Limit ComboBox (10K to 10G in Kbps) + Duration ComboBox
+          // Row 2: Bandwidth Limit ComboBox (10K to 10G in Kbps)
           Row(
             children: [
               const Text(
-                'Débit :',
+                'Limite Débit :',
                 style: TextStyle(
                   color: Color(0xFF94A3B8),
                   fontSize: 11,
                   fontWeight: FontWeight.w600,
                 ),
               ),
-              const SizedBox(width: 6),
+              const SizedBox(width: 8),
               Expanded(
-                flex: 6,
                 child: Container(
                   height: 34,
                   padding: const EdgeInsets.symmetric(horizontal: 8),
@@ -666,13 +660,14 @@ class _CockpitHomeScreenState extends State<CockpitHomeScreen> {
                       dropdownColor: const Color(0xFF1E293B),
                       style: const TextStyle(
                         color: Color(0xFF38BDF8),
-                        fontSize: 11.5,
+                        fontSize: 12,
                         fontWeight: FontWeight.bold,
                       ),
                       items: BandwidthPreset.typicalPresets
                           .map((b) => DropdownMenuItem(
                                 value: b,
-                                child: Text(b.displayLabel, overflow: TextOverflow.ellipsis),
+                                child: Text('${b.displayLabel} — ${b.category}',
+                                    overflow: TextOverflow.ellipsis),
                               ))
                           .toList(),
                       onChanged: isRunning
@@ -685,154 +680,154 @@ class _CockpitHomeScreenState extends State<CockpitHomeScreen> {
                   ),
                 ),
               ),
-              const SizedBox(width: 8),
-              const Text(
-                'Durée :',
-                style: TextStyle(
-                  color: Color(0xFF94A3B8),
-                  fontSize: 11,
-                  fontWeight: FontWeight.w600,
-                ),
-              ),
-              const SizedBox(width: 6),
-              Expanded(
-                flex: 3,
-                child: Container(
-                  height: 34,
-                  padding: const EdgeInsets.symmetric(horizontal: 8),
-                  decoration: BoxDecoration(
-                    color: const Color(0xFF1E293B),
-                    borderRadius: BorderRadius.circular(6),
-                    border: Border.all(color: const Color(0xFF334155)),
-                  ),
-                  child: DropdownButtonHideUnderline(
-                    child: DropdownButton<int>(
-                      isExpanded: true,
-                      value: _selectedDurationSec,
-                      dropdownColor: const Color(0xFF1E293B),
-                      style: const TextStyle(color: Colors.white, fontSize: 11.5),
-                      items: const [
-                        DropdownMenuItem(value: 10, child: Text('10 s')),
-                        DropdownMenuItem(value: 30, child: Text('30 s')),
-                        DropdownMenuItem(value: 60, child: Text('60 s')),
-                        DropdownMenuItem(value: 120, child: Text('120 s')),
-                        DropdownMenuItem(value: 0, child: Text('Continu')),
-                      ],
-                      onChanged: isRunning
-                          ? null
-                          : (v) {
-                              if (v != null) setState(() => _selectedDurationSec = v);
-                            },
-                    ),
-                  ),
-                ),
-              ),
             ],
           ),
           const SizedBox(height: 7),
 
-          // Row 3: The 4 Operational Modes Selector (UDP DL | UDP UL | TCP DL | TCP UL)
+          // Row 3: FTE Mode Selector: [AUTO 4 MODES (Default)] or Manual Mode with plain-French FTE subtitle
           Row(
-            children: TestPhaseMode.activeModes.map((mode) {
-              final isSelected = _selectedMode == mode;
-              final isActiveNow = isRunning && _netMetric.mode == mode;
-              return Expanded(
+            children: [
+              Expanded(
+                flex: 3,
                 child: Padding(
-                  padding: const EdgeInsets.symmetric(horizontal: 2),
+                  padding: const EdgeInsets.only(right: 3),
                   child: InkWell(
-                    onTap: isRunning ? null : () => setState(() => _selectedMode = mode),
+                    onTap: isRunning
+                        ? null
+                        : () => setState(() => _autoCycleFourModes = true),
                     child: Container(
-                      padding: const EdgeInsets.symmetric(vertical: 7),
+                      padding: const EdgeInsets.symmetric(vertical: 5),
                       decoration: BoxDecoration(
-                        color: isActiveNow
-                            ? const Color(0xFF059669)
-                            : (isSelected ? const Color(0xFF0284C7) : const Color(0xFF1E293B)),
+                        color: _autoCycleFourModes
+                            ? const Color(0xFF0284C7)
+                            : const Color(0xFF1E293B),
                         borderRadius: BorderRadius.circular(6),
                         border: Border.all(
-                          color: isActiveNow
-                              ? const Color(0xFF34D399)
-                              : (isSelected ? const Color(0xFF38BDF8) : const Color(0xFF334155)),
+                          color: _autoCycleFourModes
+                              ? const Color(0xFF38BDF8)
+                              : const Color(0xFF334155),
                         ),
                       ),
                       alignment: Alignment.center,
-                      child: Text(
-                        mode.code.replaceAll('_', ' '),
-                        style: TextStyle(
-                          color: (isSelected || isActiveNow)
-                              ? Colors.white
-                              : const Color(0xFF94A3B8),
-                          fontWeight: FontWeight.bold,
-                          fontSize: 11,
-                        ),
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Text(
+                            'AUTO 4x',
+                            style: TextStyle(
+                              color: _autoCycleFourModes
+                                  ? Colors.white
+                                  : const Color(0xFF94A3B8),
+                              fontWeight: FontWeight.bold,
+                              fontSize: 10.5,
+                            ),
+                          ),
+                          Text(
+                            'Cycle 3s',
+                            style: TextStyle(
+                              color: _autoCycleFourModes
+                                  ? const Color(0xFFE0F2FE)
+                                  : const Color(0xFF64748B),
+                              fontSize: 8.5,
+                            ),
+                          ),
+                        ],
                       ),
                     ),
                   ),
                 ),
-              );
-            }).toList(),
+              ),
+              ...TestPhaseMode.activeModes.map((mode) {
+                final isSelectedManual = !_autoCycleFourModes && _selectedMode == mode;
+                final isActiveNow = isRunning && _netMetric.mode == mode;
+                return Expanded(
+                  flex: 3,
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 1.5),
+                    child: InkWell(
+                      onTap: isRunning
+                          ? null
+                          : () => setState(() {
+                                _autoCycleFourModes = false;
+                                _selectedMode = mode;
+                              }),
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(vertical: 5),
+                        decoration: BoxDecoration(
+                          color: isActiveNow
+                              ? const Color(0xFF059669)
+                              : (isSelectedManual
+                                  ? const Color(0xFF0284C7)
+                                  : const Color(0xFF1E293B)),
+                          borderRadius: BorderRadius.circular(6),
+                          border: Border.all(
+                            color: isActiveNow
+                                ? const Color(0xFF34D399)
+                                : (isSelectedManual
+                                    ? const Color(0xFF38BDF8)
+                                    : const Color(0xFF334155)),
+                          ),
+                        ),
+                        alignment: Alignment.center,
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Text(
+                              mode.code.replaceAll('_', ' '),
+                              style: TextStyle(
+                                color: (isSelectedManual || isActiveNow)
+                                    ? Colors.white
+                                    : const Color(0xFF94A3B8),
+                                fontWeight: FontWeight.bold,
+                                fontSize: 10,
+                              ),
+                            ),
+                            Text(
+                              fteSubtitles[mode] ?? '',
+                              style: TextStyle(
+                                color: (isSelectedManual || isActiveNow)
+                                    ? const Color(0xFFE0F2FE)
+                                    : const Color(0xFF64748B),
+                                fontSize: 8.0,
+                              ),
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
+                );
+              }),
+            ],
           ),
-          const SizedBox(height: 7),
+          const SizedBox(height: 8),
 
-          // Row 4: Start Selected Mode / Sequential 4-Mode Suite / Stop
-          if (!isRunning)
-            Row(
-              children: [
-                Expanded(
-                  flex: 5,
-                  child: ElevatedButton.icon(
-                    style: ElevatedButton.styleFrom(
-                      backgroundColor: const Color(0xFF0284C7),
-                      foregroundColor: Colors.white,
-                      padding: const EdgeInsets.symmetric(vertical: 10),
-                      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(7)),
-                    ),
-                    onPressed: _onStartSingleSelectedMode,
-                    icon: const Icon(Icons.play_arrow, size: 18),
-                    label: Text(
-                      'LANCER ${_selectedMode.code.replaceAll("_", " ")}',
-                      style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 12),
-                    ),
-                  ),
-                ),
-                const SizedBox(width: 6),
-                Expanded(
-                  flex: 5,
-                  child: ElevatedButton.icon(
-                    style: ElevatedButton.styleFrom(
-                      backgroundColor: const Color(0xFF059669),
-                      foregroundColor: Colors.white,
-                      padding: const EdgeInsets.symmetric(vertical: 10),
-                      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(7)),
-                    ),
-                    onPressed: _onStartFourModesSequentialSuite,
-                    icon: const Icon(Icons.playlist_play, size: 18),
-                    label: const Text(
-                      'SUITE 4 MODES',
-                      style: TextStyle(fontWeight: FontWeight.bold, fontSize: 12),
-                    ),
-                  ),
-                ),
-              ],
-            )
-          else
-            SizedBox(
-              width: double.infinity,
-              child: ElevatedButton.icon(
-                style: ElevatedButton.styleFrom(
-                  backgroundColor: const Color(0xFFDC2626),
-                  foregroundColor: Colors.white,
-                  padding: const EdgeInsets.symmetric(vertical: 10),
-                  shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(7)),
-                ),
-                onPressed: _netService.stopTest,
-                icon: const Icon(Icons.stop, size: 18),
-                label: Text(
-                  'ARRÊTER LE TEST ($_statusBanner)',
-                  style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 12),
-                  overflow: TextOverflow.ellipsis,
+          // Row 4: Single Unified START / STOP Button
+          SizedBox(
+            width: double.infinity,
+            child: ElevatedButton.icon(
+              style: ElevatedButton.styleFrom(
+                backgroundColor:
+                    isRunning ? const Color(0xFFDC2626) : const Color(0xFF059669),
+                foregroundColor: Colors.white,
+                padding: const EdgeInsets.symmetric(vertical: 12),
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(8),
                 ),
               ),
+              onPressed: _onToggleStartStop,
+              icon: Icon(isRunning ? Icons.stop_circle : Icons.play_circle_fill, size: 20),
+              label: Text(
+                isRunning
+                    ? 'STOP (● REC ${_recorderService.sampleCount}s • ${_netMetric.testType})'
+                    : (_autoCycleFourModes
+                        ? 'START (AUTO 4 MODES EN BOUCLE + REC BRUT)'
+                        : 'START (${_selectedMode.code.replaceAll("_", " ")} CONTINU + REC BRUT)'),
+                style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 12.5),
+              ),
             ),
+          ),
         ],
       ),
     );
@@ -888,4 +883,3 @@ class _SparklinePainter extends CustomPainter {
   @override
   bool shouldRepaint(covariant _SparklinePainter oldDelegate) => true;
 }
-
