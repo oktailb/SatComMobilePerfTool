@@ -133,10 +133,12 @@ class SatelliteFootprint {
 class OrbitalComputationResult {
   final List<SatellitePosition> visibleSatellites;
   final List<SatelliteFootprint> footprints;
+  final int totalVisibleAboveHorizon;
 
   const OrbitalComputationResult({
     required this.visibleSatellites,
     required this.footprints,
+    this.totalVisibleAboveHorizon = 0,
   });
 }
 
@@ -342,6 +344,11 @@ class Sgp4OrbitalService {
   bool wasRefreshedOnlineThisSession(String name) =>
       _refreshedOnlineThisSession.contains(name);
 
+  /// Maximum number of most relevant satellites (highest elevation / closest slant range)
+  /// kept for map display, compass Skyview, and JSON/CSV recording to avoid
+  /// visual clutter and oversized post-processing files.
+  static const int maxRelevantSatellites = 8;
+
   /// Computes visible satellites, 3D helicopter body-frame angles, RF parameters,
   /// and ground coverage footprints at the given observer coordinates and attitude.
   OrbitalComputationResult computeSkyAndFootprints({
@@ -354,6 +361,7 @@ class Sgp4OrbitalService {
     double minElevationDeg = 5.0,
     double antennaBoresightElDeg = 90.0,
     double antennaBoresightAzDeg = 0.0,
+    int maxSatellites = maxRelevantSatellites,
     DateTime? utcNow,
   }) {
     final now = (utcNow ?? DateTime.now()).toUtc();
@@ -528,11 +536,27 @@ class Sgp4OrbitalService {
       ));
     }
 
+    // Sort visible satellites by highest elevation first (closest / best LOS first)
     visibleList.sort((a, b) => b.elevationDeg.compareTo(a.elevationDeg));
+    final totalAboveHorizon = visibleList.length;
+
+    // Keep only the top N (default 8) most relevant satellites for display and recording
+    final topVisible = visibleList.length > maxSatellites
+        ? visibleList.sublist(0, maxSatellites)
+        : visibleList;
+
+    // Keep footprints ONLY for the top relevant visible satellites so the map is never flooded
+    final topNames = topVisible.map((s) => s.name).toSet();
+    var relevantFootprints =
+        footprintList.where((fp) => topNames.contains(fp.name)).toList();
+    if (relevantFootprints.isEmpty && footprintList.isNotEmpty) {
+      relevantFootprints = footprintList.take(maxSatellites).toList();
+    }
 
     return OrbitalComputationResult(
-      visibleSatellites: visibleList,
-      footprints: footprintList,
+      visibleSatellites: topVisible,
+      footprints: relevantFootprints,
+      totalVisibleAboveHorizon: totalAboveHorizon,
     );
   }
 

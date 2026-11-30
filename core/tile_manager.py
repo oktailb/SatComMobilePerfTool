@@ -37,10 +37,11 @@ class TileManager(QObject):
     def __init__(self, cache_dir: str = None, parent=None):
         super().__init__(parent)
         if cache_dir is None:
-            self.cache_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "assets", "tile_cache"))
+            from core.paths import get_writable_dir
+            self.cache_dir = get_writable_dir("assets", "tile_cache")
         else:
             self.cache_dir = cache_dir
-        os.makedirs(self.cache_dir, exist_ok=True)
+            os.makedirs(self.cache_dir, exist_ok=True)
 
         # In-memory LRU cache of QPixmap
         self._mem_cache: dict[str, QPixmap] = {}

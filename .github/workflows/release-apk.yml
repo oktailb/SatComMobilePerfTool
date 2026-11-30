@@ -1,4 +1,4 @@
-name: Build & Release Android APK
+name: Build & Release Multi-Platform Suite (Android APK, Windows, Linux)
 
 on:
   push:
@@ -11,10 +11,12 @@ permissions:
   contents: write
 
 jobs:
-  build-and-release-apk:
-    name: Build Flutter Android APK & Publish Release
+  # ---------------------------------------------------------------------------
+  # 1. Android Mobile App APK (Flutter)
+  # ---------------------------------------------------------------------------
+  build-android-apk:
+    name: Build Android APK (Flutter)
     runs-on: ubuntu-latest
-
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -31,13 +33,10 @@ jobs:
           channel: 'stable'
           cache: true
 
-      - name: Install Flutter dependencies
-        working-directory: mobile_app
-        run: flutter pub get
-
-      - name: Run unit tests & static analysis
+      - name: Install dependencies & test
         working-directory: mobile_app
         run: |
+          flutter pub get
           flutter analyze
           flutter test
 
@@ -45,28 +44,119 @@ jobs:
         working-directory: mobile_app
         run: flutter build apk --release
 
-      - name: Prepare Release Artifacts
+      - name: Prepare Android Release Asset
         run: |
           TAG_NAME="${GITHUB_REF_NAME:-latest}"
           mkdir -p release_assets
-          cp mobile_app/build/app/outputs/flutter-apk/app-release.apk "release_assets/SatComFlightBench-${TAG_NAME}.apk"
-          cd release_assets
-          sha256sum "SatComFlightBench-${TAG_NAME}.apk" > SHA256SUMS.txt
+          cp mobile_app/build/app/outputs/flutter-apk/app-release.apk "release_assets/SatComFlightBench-Android-${TAG_NAME}.apk"
 
-      - name: Upload APK Artifact (Actions tab)
+      - name: Upload Android Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: SatComFlightBench-APK-${{ github.ref_name }}
-          path: release_assets/*
+          name: asset-android-apk
+          path: release_assets/*.apk
 
-      - name: Create GitHub Release on Tag
-        if: startsWith(github.ref, 'refs/tags/')
+  # ---------------------------------------------------------------------------
+  # 2. Windows Standalone Desktop Package (Embedded Python + PySide6 + iperf3.exe)
+  # ---------------------------------------------------------------------------
+  build-windows-standalone:
+    name: Build Windows Standalone (Embedded Python)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: 'pip'
+
+      - name: Install Python dependencies & PyInstaller
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pyinstaller
+
+      - name: Run Python validation pipeline
+        run: python test_bench.py
+
+      - name: Build Standalone Windows Portable Package (.zip)
+        run: |
+          python build_standalone.py
+          $tag = if ($env:GITHUB_REF_NAME) { $env:GITHUB_REF_NAME } else { "latest" }
+          New-Item -ItemType Directory -Force -Path release_assets | Out-Null
+          Copy-Item "dist\HelicopterSatComBench-Windows-x64.zip" "release_assets\HelicopterSatComBench-Windows-x64-$tag.zip"
+
+      - name: Upload Windows Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: asset-windows-standalone
+          path: release_assets/*.zip
+
+  # ---------------------------------------------------------------------------
+  # 3. Linux Standalone Desktop Package (Embedded Python + PySide6)
+  # ---------------------------------------------------------------------------
+  build-linux-standalone:
+    name: Build Linux Standalone (Embedded Python)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: 'pip'
+
+      - name: Install system libs & Python dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libegl1 libdbus-1-3 libxkbcommon-x11-0 libxcb-cursor0 iperf3
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pyinstaller
+
+      - name: Run Python validation pipeline
+        run: python test_bench.py
+
+      - name: Build Standalone Linux Portable Package (.tar.gz)
+        run: |
+          python build_standalone.py
+          TAG_NAME="${GITHUB_REF_NAME:-latest}"
+          mkdir -p release_assets
+          cp dist/HelicopterSatComBench-Linux-x86_64.tar.gz "release_assets/HelicopterSatComBench-Linux-x86_64-${TAG_NAME}.tar.gz"
+
+      - name: Upload Linux Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: asset-linux-standalone
+          path: release_assets/*.tar.gz
+
+  # ---------------------------------------------------------------------------
+  # 4. Publish Unified GitHub Release on Tag
+  # ---------------------------------------------------------------------------
+  publish-release:
+    name: Publish GitHub Release (APK + Windows + Linux)
+    needs: [build-android-apk, build-windows-standalone, build-linux-standalone]
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all platform artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: all_release_assets
+          merge-multiple: true
+
+      - name: Generate SHA256 Checksums
+        working-directory: all_release_assets
+        run: sha256sum * > SHA256SUMS.txt
+
+      - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          name: "SatCom Flight Bench ${{ github.ref_name }}"
+          name: "SatCom Flight Bench Suite ${{ github.ref_name }}"
           generate_release_notes: true
           files: |
-            release_assets/*.apk
-            release_assets/SHA256SUMS.txt
+            all_release_assets/*
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

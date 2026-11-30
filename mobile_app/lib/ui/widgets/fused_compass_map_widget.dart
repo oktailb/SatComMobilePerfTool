@@ -32,7 +32,7 @@ class FusedCompassMapWidget extends StatefulWidget {
 class _FusedCompassMapWidgetState extends State<FusedCompassMapWidget> {
   int _zoom = 10;
   bool _followHelicopter = true;
-  bool _showFootprints = true;
+  bool _showFootprints = false; // Disabled by default so map stays 100% clean; toggleable via globe button
   bool _showSkyDomeOverlay = true;
   double _panCenterLat = 43.4367;
   double _panCenterLon = 5.2150;
@@ -446,13 +446,16 @@ class _FusedCompassMapPainter extends CustomPainter {
     final acScreen = _geoToScreen(attitude.lat, attitude.lon, size);
     final acOffset = Offset(acScreen.$1, acScreen.$2);
 
-    // 1. Draw Satellite Footprints on Map
-    if (showFootprints) {
+    // 1. Draw Satellite Footprints on Map (limited to top 8 relevant satellites;
+    //    only draw geodesic circle for the #1 primary satellite to prevent map clutter)
+    if (showFootprints && footprints.isNotEmpty) {
+      final primaryFpName = footprints.first.name;
       for (final fp in footprints) {
         final satScreen = _geoToScreen(fp.lat, fp.lon, size);
         final satOffset = Offset(satScreen.$1, satScreen.$2);
+        final isPrimaryFp = fp.name == primaryFpName;
 
-        if (fp.coversObserver || zoom <= 6) {
+        if (isPrimaryFp) {
           final path = Path();
           const int nPts = 28;
           final lat0 = fp.lat * math.pi / 180.0;
@@ -479,37 +482,39 @@ class _FusedCompassMapPainter extends CustomPainter {
           }
           path.close();
 
-          final fillPaint = Paint()
-            ..style = PaintingStyle.fill
-            ..color = fp.coversObserver
-                ? const Color(0x18059669)
-                : const Color(0x0A0284C7);
-          final borderPaint = Paint()
-            ..style = PaintingStyle.stroke
-            ..strokeWidth = fp.coversObserver ? 1.5 : 0.8
-            ..color = fp.coversObserver
-                ? const Color(0xAA059669)
-                : const Color(0x550284C7);
-
-          canvas.drawPath(path, fillPaint);
-          canvas.drawPath(path, borderPaint);
+          canvas.drawPath(
+            path,
+            Paint()
+              ..style = PaintingStyle.fill
+              ..color = const Color(0x14059669),
+          );
+          canvas.drawPath(
+            path,
+            Paint()
+              ..style = PaintingStyle.stroke
+              ..strokeWidth = 1.4
+              ..color = const Color(0x99059669),
+          );
         }
 
         if (satOffset.dx >= -20 &&
             satOffset.dx <= size.width + 20 &&
             satOffset.dy >= -20 &&
             satOffset.dy <= size.height + 20) {
-          if (fp.coversObserver) {
-            final linkPaint = Paint()
-              ..color = const Color(0x77059669)
-              ..strokeWidth = 1.2;
-            canvas.drawLine(acOffset, satOffset, linkPaint);
+          if (isPrimaryFp) {
+            canvas.drawLine(
+              acOffset,
+              satOffset,
+              Paint()
+                ..color = const Color(0x88059669)
+                ..strokeWidth = 1.2,
+            );
           }
           canvas.drawCircle(
             satOffset,
-            fp.coversObserver ? 4.0 : 2.5,
+            isPrimaryFp ? 4.5 : 3.0,
             Paint()
-              ..color = fp.coversObserver
+              ..color = isPrimaryFp
                   ? const Color(0xFF059669)
                   : const Color(0xFF0284C7),
           );

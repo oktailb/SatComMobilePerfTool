@@ -1,11 +1,16 @@
 """
 Main Application Window for Helicopter SatCom Benchmark
-Thread-safe, high performance architecture with separated UI render and orbital timers.
-Supports live dynamic i18n (EN default, FR, JA), Day/Night Mode, and multiple export formats.
+Backports all Android cockpit improvements to the Python Desktop Suite:
+- Unified 2D Map + 360° Compass & Skyview Dome (HSI) as the primary view
+- Automatic online CelesTrak TLE update at startup and constellation switch
+- Continuous AUTO 4-Mode Time-Division Multiplexed (3s Round-Robin) cycling + single continuous modes
+- 78-column raw telemetry correlation & automatic level-9 `.tar.gz` compression
 """
 
+import os
 import time
 import math
+import subprocess
 import threading
 from PySide6.QtWidgets import (
     QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QSplitter,
@@ -16,12 +21,12 @@ from PySide6.QtCore import Qt, QTimer, Signal, Slot
 from PySide6.QtGui import QFont
 
 from core.sat_engine import SatelliteGeometryEngine
-from core.telemetry import TelemetryManager, AttitudeState
-from core.net_engine import NetworkBenchmarkEngine, LiveNetworkMetric
+from core.telemetry import TelemetryManager
+from core.net_engine import NetworkBenchmarkEngine
 from core.recorder import SessionRecorder
 from core.mobile_telemetry import MobileTelemetryReceiver
 from core.server_presets import get_server_health_checker
-from core.i18n import t, set_language, get_current_language, register_language_listener
+from core.i18n import t, set_language, register_language_listener
 
 from gui.widgets.polar_radar import PolarRadarWidget
 from gui.widgets.footprint_map import FootprintMapWidget
@@ -101,17 +106,6 @@ QTabBar::tab:selected {
     border-bottom: 2px solid #38bdf8;
     font-weight: bold;
 }
-QSlider::groove:horizontal {
-    height: 6px;
-    background: #334155;
-    border-radius: 3px;
-}
-QSlider::handle:horizontal {
-    background: #38bdf8;
-    width: 14px;
-    margin: -4px 0;
-    border-radius: 7px;
-}
 QStatusBar {
     background-color: #0f172a;
     border-top: 1px solid #334155;
@@ -154,9 +148,6 @@ QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox {
     min-height: 22px;
     color: #0f172a;
 }
-QLineEdit:focus, QComboBox:focus, QSpinBox:focus, QDoubleSpinBox:focus {
-    border: 1px solid #0284c7;
-}
 QPushButton {
     background-color: #e2e8f0;
     border: 1px solid #94a3b8;
@@ -165,10 +156,6 @@ QPushButton {
     color: #0f172a;
     font-weight: bold;
     font-size: 11px;
-}
-QPushButton:hover {
-    background-color: #cbd5e1;
-    border-color: #64748b;
 }
 QTabWidget::pane {
     border: 1px solid #cbd5e1;
@@ -191,17 +178,6 @@ QTabBar::tab:selected {
     border-bottom: 2px solid #0284c7;
     font-weight: bold;
 }
-QSlider::groove:horizontal {
-    height: 6px;
-    background: #cbd5e1;
-    border-radius: 3px;
-}
-QSlider::handle:horizontal {
-    background: #0284c7;
-    width: 14px;
-    margin: -4px 0;
-    border-radius: 7px;
-}
 QStatusBar {
     background-color: #e2e8f0;
     border-top: 1px solid #cbd5e1;
@@ -215,7 +191,6 @@ QStatusBar {
 class HelicopterSatComBenchWindow(QMainWindow):
     log_signal = Signal(str)
     status_signal = Signal(str, int)
-    stepper_signal = Signal(str, str)
     recording_state_signal = Signal(bool, str)
     test_running_signal = Signal(bool)
     test_finished_signal = Signal(dict)
@@ -235,45 +210,43 @@ class HelicopterSatComBenchWindow(QMainWindow):
         self._cached_satellites: list[dict] = []
         self._cached_footprints: list[dict] = []
         self._suite_running = False
-        self._last_orbit_calc_time = 0.0
+        self._last_record_tick_time = 0.0
 
         # 2. Build UI Layout
         self._init_ui()
         self.apply_theme(True)
         self.retranslate_ui()
 
-        # Start continuous low-latency ping monitor targeting the configured benchmark server
         initial_srv = self.ctrl_panel.edit_server.text().strip() or "89.187.160.1"
         self.net_engine.start_ping_monitor(target=initial_srv, interval_sec=0.5)
 
-        # 3. Connect thread-safe UI signals & language listener
+        # 3. Connect thread-safe UI signals
         self.log_signal.connect(self._append_log_message)
         self.status_signal.connect(self._update_status_bar)
-        self.stepper_signal.connect(self.ctrl_panel.set_stepper_status)
         self.recording_state_signal.connect(self.ctrl_panel.set_recording_state)
         self.test_running_signal.connect(self.ctrl_panel.set_test_running)
         self.test_finished_signal.connect(self._apply_test_finished)
         self.constellation_updated_signal.connect(self.attitude_ctrl.set_constellation_info)
         register_language_listener(lambda _: self.retranslate_ui())
 
-        # Initial satellite calculation & constellation status sync
         self._update_satellite_positions()
         self.attitude_ctrl.set_constellation_info(len(self.sat_engine.satellites), self.sat_engine.current_constellation)
+
+        # Automatically refresh TLEs from CelesTrak on startup in background
+        self._on_constellation_changed(self.sat_engine.current_constellation, True)
 
         # 4. High-performance UI & Charts Render Timer (30 FPS)
         self.ui_timer = QTimer(self)
         self.ui_timer.timeout.connect(self._on_ui_tick)
         self.ui_timer.start(33)
 
-        # 5. Slow Orbit Propagation Timer (1 Hz)
+        # 5. Orbit Propagation Timer (1 Hz)
         self.orbit_timer = QTimer(self)
         self.orbit_timer.timeout.connect(self._update_satellite_positions)
         self.orbit_timer.start(1000)
 
-        self._log("System initialized. Skyfield loaded with " + str(len(self.sat_engine.satellites)) + " satellites.")
-
     def _init_ui(self):
-        self.resize(1400, 860)
+        self.resize(1420, 860)
         central = QWidget()
         self.setCentralWidget(central)
         root_layout = QVBoxLayout(central)
@@ -313,13 +286,11 @@ class HelicopterSatComBenchWindow(QMainWindow):
         self.badge_los.setStyleSheet("background: #065f46; padding: 3px 8px; border-radius: 4px; color: #6ee7b7; font-weight: bold; font-size: 11px;")
         h_layout.addWidget(self.badge_los)
 
-        # Theme Switcher (Day / Night)
         self.btn_theme_toggle = QPushButton("☀️ Day Mode")
         self.btn_theme_toggle.setStyleSheet("background: #334155; color: #f8fafc; padding: 3px 8px; font-weight: bold;")
         self.btn_theme_toggle.clicked.connect(self._toggle_theme)
         h_layout.addWidget(self.btn_theme_toggle)
 
-        # Language Switcher
         self.combo_lang = QComboBox()
         self.combo_lang.addItem("🇬🇧 English", "en")
         self.combo_lang.addItem("🇫🇷 Français", "fr")
@@ -332,30 +303,34 @@ class HelicopterSatComBenchWindow(QMainWindow):
         # --- Main Splitter ---
         splitter = QSplitter(Qt.Horizontal)
 
-        # Left Container
+        # Left Container: Fused Map+Compass (Primary Tab 0), Smartphone Link, Standalone Radar, Polar Heatmap
         left_widget = QWidget()
         left_layout = QVBoxLayout(left_widget)
         left_layout.setContentsMargins(0, 0, 0, 0)
 
         self.tabs_visu = QTabWidget()
+
+        self.map_widget = FootprintMapWidget()
+        self.map_widget.tare_requested.connect(self._on_tare_requested)
+
+        self.mobile_widget = MobileReceiverWidget(self.mobile_receiver)
+
         self.radar_widget = PolarRadarWidget()
         self.radar_widget.pitch_changed.connect(lambda p: self.telemetry_mgr.update_manual(pitch=p))
         self.radar_widget.roll_changed.connect(lambda r: self.telemetry_mgr.update_manual(roll=r))
         self.radar_widget.heading_changed.connect(lambda h: self.telemetry_mgr.update_manual(heading=h))
 
         self.heatmap_widget = AntennaHeatmapWidget()
-        self.map_widget = FootprintMapWidget()
-        self.map_widget.set_perf_test_checker(self.is_benchmarking)
-        self.mobile_widget = MobileReceiverWidget(self.mobile_receiver)
 
-        self.tabs_visu.addTab(self.radar_widget, t("tab_radar"))
-        self.tabs_visu.addTab(self.map_widget, t("tab_footprint_map"))
-        self.tabs_visu.addTab(self.heatmap_widget, t("tab_heatmap"))
+        self.tabs_visu.addTab(self.map_widget, "🗺️🧭 Carte & Boussole Skyview (HSI)")
         self.tabs_visu.addTab(self.mobile_widget, t("tab_mobile"))
-        left_layout.addWidget(self.tabs_visu, stretch=2)
+        self.tabs_visu.addTab(self.radar_widget, t("tab_radar"))
+        self.tabs_visu.addTab(self.heatmap_widget, t("tab_heatmap"))
+        left_layout.addWidget(self.tabs_visu, stretch=3)
 
         self.attitude_ctrl = AttitudeControlWidget(self.telemetry_mgr)
         self.attitude_ctrl.constellation_changed.connect(self._on_constellation_changed)
+        self.attitude_ctrl.tare_calibrated.connect(lambda: self._show_status("🎯 Tare 0° appliquée", 3000))
         left_layout.addWidget(self.attitude_ctrl, stretch=1)
         splitter.addWidget(left_widget)
 
@@ -368,11 +343,9 @@ class HelicopterSatComBenchWindow(QMainWindow):
         right_layout.addWidget(self.charts_widget, stretch=3)
 
         self.ctrl_panel = ControlPanelWidget()
-        self.ctrl_panel.start_single_test_requested.connect(self._on_start_single_test)
-        self.ctrl_panel.start_suite_requested.connect(self._on_start_suite)
-        self.ctrl_panel.start_360_audit_requested.connect(self._on_start_360_audit)
+        self.ctrl_panel.start_continuous_requested.connect(self._on_start_continuous_mode)
         self.ctrl_panel.stop_test_requested.connect(self._on_stop_test)
-        self.ctrl_panel.record_toggle_requested.connect(self._on_record_toggle)
+        self.ctrl_panel.open_archive_requested.connect(self._on_open_archive)
         self.ctrl_panel.pure_python_toggled.connect(self._on_pure_python_toggled)
         self.ctrl_panel.bench_interface_changed.connect(self._on_bench_interface_changed)
         self.ctrl_panel.probe_server_requested.connect(self._on_probe_server)
@@ -381,17 +354,21 @@ class HelicopterSatComBenchWindow(QMainWindow):
         right_layout.addWidget(self.ctrl_panel, stretch=1)
 
         self.console_log = QTextEdit()
-        self.console_log.setMaximumHeight(70)
+        self.console_log.setMaximumHeight(68)
         self.console_log.setReadOnly(True)
         right_layout.addWidget(self.console_log)
 
         splitter.addWidget(right_widget)
-        splitter.setSizes([560, 840])
+        splitter.setSizes([640, 780])
         root_layout.addWidget(splitter, stretch=1)
 
-        # Status Bar
         self.status_bar = QStatusBar()
         self.setStatusBar(self.status_bar)
+
+    def _on_tare_requested(self):
+        self.telemetry_mgr.calibrate_pitch_roll_tare()
+        self._log("🎯 Tare 0° appliquée (compensation support cabine).")
+        self._show_status("🎯 Tare 0° appliquée", 3000)
 
     def _toggle_theme(self):
         self.apply_theme(not self.is_dark_theme)
@@ -403,18 +380,12 @@ class HelicopterSatComBenchWindow(QMainWindow):
             self.btn_theme_toggle.setText(t("theme_day"))
             self.header.setStyleSheet("background-color: #0f172a; border-radius: 6px; padding: 4px;")
             self.title_lbl.setStyleSheet("color: #38bdf8;")
-            self.badge_gps.setStyleSheet("background: #1e293b; padding: 3px 8px; border-radius: 4px; color: #38bdf8; font-weight: bold; font-size: 11px;")
-            self.badge_hdg.setStyleSheet("background: #1e293b; padding: 3px 8px; border-radius: 4px; color: #f8fafc; font-weight: bold; font-size: 11px;")
-            self.badge_pitch_roll.setStyleSheet("background: #1e293b; padding: 3px 8px; border-radius: 4px; color: #f8fafc; font-size: 11px;")
             self.console_log.setStyleSheet("background-color: #020617; color: #38bdf8; font-family: Consolas; font-size: 11px;")
         else:
             self.setStyleSheet(DAY_STYLESHEET)
             self.btn_theme_toggle.setText(t("theme_night"))
             self.header.setStyleSheet("background-color: #ffffff; border: 1px solid #cbd5e1; border-radius: 6px; padding: 4px;")
             self.title_lbl.setStyleSheet("color: #0284c7;")
-            self.badge_gps.setStyleSheet("background: #f1f5f9; border: 1px solid #cbd5e1; padding: 3px 8px; border-radius: 4px; color: #0284c7; font-weight: bold; font-size: 11px;")
-            self.badge_hdg.setStyleSheet("background: #f1f5f9; border: 1px solid #cbd5e1; padding: 3px 8px; border-radius: 4px; color: #0f172a; font-weight: bold; font-size: 11px;")
-            self.badge_pitch_roll.setStyleSheet("background: #f1f5f9; border: 1px solid #cbd5e1; padding: 3px 8px; border-radius: 4px; color: #0f172a; font-size: 11px;")
             self.console_log.setStyleSheet("background-color: #ffffff; color: #0369a1; border: 1px solid #cbd5e1; font-family: Consolas; font-size: 11px;")
 
         self.radar_widget.set_theme(is_dark)
@@ -432,17 +403,16 @@ class HelicopterSatComBenchWindow(QMainWindow):
         self.title_lbl.setText(t("header_title"))
         self.btn_theme_toggle.setText(t("theme_day") if self.is_dark_theme else t("theme_night"))
 
-        self.tabs_visu.setTabText(0, t("tab_radar"))
-        self.tabs_visu.setTabText(1, t("tab_footprint_map"))
-        self.tabs_visu.setTabText(2, t("tab_heatmap"))
-        self.tabs_visu.setTabText(3, t("tab_mobile"))
+        self.tabs_visu.setTabText(0, "🗺️🧭 Carte & Boussole Skyview (HSI)")
+        self.tabs_visu.setTabText(1, t("tab_mobile"))
+        self.tabs_visu.setTabText(2, t("tab_radar"))
+        self.tabs_visu.setTabText(3, t("tab_heatmap"))
 
         self.radar_widget.retranslate_ui()
         self.map_widget.retranslate_ui()
         self.attitude_ctrl.retranslate_ui()
         self.charts_widget.retranslate_ui()
         self.ctrl_panel.retranslate_ui()
-
         self._show_status(t("status_ready"))
 
     def _log(self, text: str):
@@ -450,12 +420,6 @@ class HelicopterSatComBenchWindow(QMainWindow):
 
     def _show_status(self, msg: str, timeout_ms: int = 0):
         self.status_signal.emit(msg, timeout_ms)
-
-    def _set_stepper(self, text: str, alert_type: str = "idle"):
-        self.stepper_signal.emit(text, alert_type)
-
-    def _set_recording(self, recording: bool, session_name: str = ""):
-        self.recording_state_signal.emit(recording, session_name)
 
     def _set_test_running(self, running: bool):
         self.test_running_signal.emit(running)
@@ -482,17 +446,15 @@ class HelicopterSatComBenchWindow(QMainWindow):
                 heading_deg=att.heading_deg,
                 pitch_deg=att.pitch_deg,
                 roll_deg=att.roll_deg,
-                min_elevation_deg=10.0
+                min_elevation_deg=5.0
             )
             self._cached_satellites = sats
 
-            # Calculate theoretical ground coverage footprints for all satellites
             footprints = self.sat_engine.compute_constellation_footprints(
                 obs_lat=att.lat,
                 obs_lon=att.lon
             )
             self._cached_footprints = footprints
-            self._last_orbit_calc_time = time.time()
         except Exception:
             pass
 
@@ -502,18 +464,24 @@ class HelicopterSatComBenchWindow(QMainWindow):
 
         sats = self._cached_satellites
 
-        # 1. Update Radar with attitude and live GPS coordinates
-        self.radar_widget.update_data(sats, att.heading_deg, att.pitch_deg, att.roll_deg, att.lat, att.lon, att.alt_m)
-
-        # 2. Update 2D Footprint Map with coverage circles and aircraft position
+        # 1. Update Fused 2D Map + 360° Compass Skyview Dome
         self.map_widget.update_data(
             self._cached_footprints,
             att.lat,
             att.lon,
             att.alt_m,
             att.heading_deg,
-            self.sat_engine.current_constellation
+            self.sat_engine.current_constellation,
+            visible_satellites=sats,
+            pitch_deg=att.pitch_deg,
+            roll_deg=att.roll_deg,
+            ground_speed_kmh=att.ground_speed_kmh,
+            gps_track_deg=att.gps_track_deg,
+            crab_angle_deg=att.crab_angle_deg
         )
+
+        # 2. Update Standalone Polar Radar
+        self.radar_widget.update_data(sats, att.heading_deg, att.pitch_deg, att.roll_deg, att.lat, att.lon, att.alt_m)
 
         # 3. Update Header Badges
         lat_dir = "N" if att.lat >= 0 else "S"
@@ -522,7 +490,6 @@ class HelicopterSatComBenchWindow(QMainWindow):
         self.badge_hdg.setText(f"{t('hdg_label')}: {int(att.heading_deg):03d}°")
         self.badge_pitch_roll.setText(t("pitch_roll_label", pitch=att.pitch_deg, roll=att.roll_deg))
 
-        # Check for significant GPS displacement (> ~200m) to trigger immediate satellite recalculation
         if not hasattr(self, "_last_calc_lat") or math.hypot(att.lat - self._last_calc_lat, att.lon - self._last_calc_lon) > 0.002:
             self._last_calc_lat = att.lat
             self._last_calc_lon = att.lon
@@ -540,7 +507,7 @@ class HelicopterSatComBenchWindow(QMainWindow):
             if primary_sat.get("is_masked"):
                 self.badge_los.setText(t("los_masked"))
                 self.badge_los.setStyleSheet("background: #991b1b; padding: 3px 8px; border-radius: 4px; color: #fecaca; font-weight: bold; font-size: 11px;")
-            elif primary_sat["elevation_deg"] >= 60.0:
+            elif primary_sat.get("in_rotor_zone", primary_sat["elevation_deg"] >= 60.0):
                 self.badge_los.setText(t("los_rotor_risk"))
                 self.badge_los.setStyleSheet("background: #92400e; padding: 3px 8px; border-radius: 4px; color: #fef3c7; font-weight: bold; font-size: 11px;")
             else:
@@ -550,26 +517,34 @@ class HelicopterSatComBenchWindow(QMainWindow):
             self.badge_sat.setText(t("no_sat_visible"))
             self.badge_los.setText("LOS: N/A")
 
-        # 3. Network Metrics & Charts
+        # 4. Network Metrics & Charts
         net = self.net_engine.get_metric_snapshot()
         self.charts_widget.append_metrics(
-            throughput_mbps=net.throughput_mbps,
+            throughput_mbps=net.throughput_kbps,
             rtt_ms=net.rtt_ms,
             jitter_ms=net.jitter_ms,
             loss_pct=net.packet_loss_pct,
             retrans=net.retransmissions
         )
 
-        # 4. Update Antenna Polar Heatmap
-        if primary_sat and net.throughput_mbps > 0:
+        if primary_sat and net.throughput_kbps > 0:
             self.heatmap_widget.add_sample(
                 rel_azimuth_deg=primary_sat.get("rel_azimuth_deg", att.heading_deg),
-                throughput_mbps=net.throughput_mbps
+                throughput_mbps=net.throughput_kbps
             )
 
-        # 5. Record tick
-        if self.recorder.is_recording:
-            self.recorder.record_tick(att, primary_sat, net, all_sats=sats)
+        # 5. Record tick (at 1 Hz during active session to match Android raw flight recorder)
+        now = time.time()
+        if self.recorder.is_recording and (now - self._last_record_tick_time >= 1.0):
+            self._last_record_tick_time = now
+            self.recorder.record_tick(
+                att,
+                primary_sat,
+                net,
+                all_sats=sats,
+                constellation=self.sat_engine.current_constellation
+            )
+            self.ctrl_panel.set_active_live_mode(net.test_type, len(self.recorder.samples))
 
     def _on_server_ip_changed(self, text: str):
         ip = text.strip()
@@ -580,62 +555,96 @@ class HelicopterSatComBenchWindow(QMainWindow):
         server = server.strip()
         if not server:
             return
-        self._log(f"Probing iperf3 server {server}:5201...")
+        self._log(f"Probing iperf3 server {server}...")
+
         def _do_probe():
             ok, msg = self.net_engine.probe_server(server, port=5201, timeout_sec=2.0)
             checker = get_server_health_checker()
             if ok:
                 self._log(f"✅ {msg}")
-                self._show_status(f"Server {server}:5201 OK", 5000)
+                self._show_status(f"Server {server} OK", 4000)
                 checker.set_status_by_address(server, state="online", message=msg)
             else:
                 self._log(f"❌ {msg}")
-                self._show_status(f"Server {server}:5201 UNREACHABLE", 7000)
-                if "busy" in msg.lower():
-                    checker.set_status_by_address(server, state="busy", message=msg)
-                else:
-                    checker.set_status_by_address(server, state="offline", message=msg)
+                self._show_status(f"Server {server} UNREACHABLE", 5000)
+                checker.set_status_by_address(server, state="offline", message=msg)
+
         threading.Thread(target=_do_probe, daemon=True).start()
 
     def _on_local_server_toggled(self, enabled: bool):
         checker = get_server_health_checker()
         if enabled:
-            res = self.net_engine.start_local_server(port=5201)
-            if isinstance(res, tuple):
-                ok, msg = res
-            else:
-                ok = bool(res)
-                msg = "Local iperf3 server started on port 5201" if ok else "Failed to start local iperf3 server"
-            if ok:
-                self._log(f"🖥️ {msg}")
-                self._show_status(msg, 5000)
-                checker.set_status("local_loopback", state="online", rtt_ms=0.2, message="Local server ready")
-            else:
-                self._log(f"⚠️ {msg}")
-                self._show_status(msg, 5000)
-                checker.set_status("local_loopback", state="offline", message=msg)
+            ok, msg = self.net_engine.start_local_server(port=5201)
+            self._log(f"🖥️ {msg}")
+            self._show_status(msg, 4000)
+            checker.set_status("local_loopback", state="online" if ok else "offline", rtt_ms=0.2 if ok else None, message=msg)
         else:
             self.net_engine.stop_local_server()
             checker.set_status("local_loopback", state="offline", message="Local server stopped")
             self._log("🖥️ Local iperf3 server stopped.")
 
-    def _on_start_single_test(self, server: str, proto: str, direction: str, bw: str, dur: int):
+    def _on_start_continuous_mode(self, server: str, mode_code: str, bw: str):
+        """
+        Unified START action:
+        Starts continuous benchmarking (either AUTO_4X 3s cycle or the selected single mode)
+        and automatically starts 78-column raw telemetry recording.
+        """
         self.net_engine.set_ping_target(server)
-        self._log(f"Starting {proto} {direction} test to {server} for {dur}s (Target BW: {bw})...")
+        export_fmt = self.ctrl_panel.combo_format.currentData() or "ALL"
+        base_tag = self.ctrl_panel.edit_session.text().strip() or "Helicopter_Sat_Bench"
+        sess_name = f"{base_tag}_{self.sat_engine.current_constellation.replace(' ', '_')}_{mode_code}"
+
+        self.recorder.start_session(sess_name, export_format=export_fmt)
+        self._last_record_tick_time = 0.0
         self._set_test_running(True)
-        self._set_stepper(f"Test in progress: {proto} {direction} ({dur}s)...", alert_type="active")
-        success = self.net_engine.start_iperf_test(
-            server=server,
-            protocol=proto,
-            direction=direction,
-            bandwidth=bw,
-            duration=dur,
-            on_complete=self._on_test_finished
-        )
-        if not success:
-            self._set_test_running(False)
-            self._set_stepper(t("fte_stepper_idle"))
-            QMessageBox.warning(self, "Warning", "A benchmark test is already running!")
+        self._log(f"▶ START: {mode_code} (Target BW: {bw}) -> Recording 78-col raw telemetry '{sess_name}'...")
+        self._show_status(f"● REC {mode_code} ({bw}) in progress...", 3000)
+
+        if mode_code == "AUTO_4X":
+            self.net_engine.start_continuous_auto_cycle_4_modes(
+                server=server,
+                bandwidth=bw,
+                slice_seconds=3,
+                on_phase_change=lambda msg: self._show_status(f"● REC | {msg}", 3000),
+            )
+        else:
+            proto = "UDP" if "UDP" in mode_code else "TCP"
+            direction = "DOWNLOAD" if "DOWN" in mode_code else "UPLOAD"
+            self.net_engine.start_iperf_test(
+                server=server,
+                protocol=proto,
+                direction=direction,
+                bandwidth=bw,
+                duration=0,  # Continuous until STOP
+                on_complete=self._on_test_finished
+            )
+
+    def _on_stop_test(self):
+        self._suite_running = False
+        self.net_engine.stop_iperf_test()
+        self._set_test_running(False)
+        if self.recorder.is_recording:
+            export_path = self.recorder.stop_session()
+            if export_path:
+                kb = self.recorder.last_compressed_bytes / 1024.0 if self.recorder.last_compressed_bytes else 0.0
+                self._log(f"✅ Session stopped & compressed: {export_path} ({kb:.1f} KB)")
+                self._show_status(f"✅ Saved: {os.path.basename(export_path)} ({kb:.1f} KB)", 6000)
+        else:
+            self._log("⏹ Test stopped.")
+
+    def _on_open_archive(self):
+        path = self.recorder.last_exported_tar_gz_path
+        if path and os.path.exists(path):
+            folder = os.path.dirname(path)
+            if os.name == "nt":
+                subprocess.Popen(["explorer", "/select,", os.path.normpath(path)])
+            self._show_status(f"📦 Archive: {path}", 5000)
+        else:
+            QMessageBox.information(
+                self,
+                "Archive .tar.gz",
+                f"Aucune archive .tar.gz générée dans cette session.\nDossier des résultats : {self.recorder.output_dir}"
+            )
 
     def _on_bench_interface_changed(self, ip: str):
         self.net_engine.set_bind_interface(ip)
@@ -648,237 +657,37 @@ class HelicopterSatComBenchWindow(QMainWindow):
         self.net_engine.use_pure_python_fallback = checked
         self._log(f"Pure Python Benchmark mode: {'ENABLED' if checked else 'DISABLED'}")
 
-    def _on_start_suite(self, server: str, dur_each: int, bw: str):
-        if self._suite_running:
-            return
-        self._suite_running = True
-        self._set_test_running(True)
-        export_fmt = self.ctrl_panel.combo_format.currentData() or "ALL"
-        self._log(f"--- Starting Full 4-Phase Benchmark Suite on {server} (4 x {dur_each}s) ---")
-
-        # Auto-start flight session recorder if not manually active
-        auto_recorded = False
-        if not self.recorder.is_recording:
-            sess_name = f"Suite_4Phase_{time.strftime('%Y%m%d_%H%M%S')}"
-            self.recorder.start_session(sess_name, export_format=export_fmt)
-            self._set_recording(True, sess_name)
-            self._log(f"Auto-started synchronized recording session '{sess_name}' (Format: {export_fmt}).")
-            auto_recorded = True
-
-        thread = threading.Thread(
-            target=self._run_suite_worker,
-            args=(server, dur_each, bw, auto_recorded, export_fmt),
-            daemon=True
-        )
-        thread.start()
-
-    def _run_suite_worker(self, server: str, dur_each: int, bw: str, auto_recorded: bool = False, export_fmt: str = "ALL"):
-        self.net_engine.set_ping_target(server)
-        
-        # Pre-flight probe check
-        ok, probe_msg = self.net_engine.probe_server(server, port=5201, timeout_sec=2.0)
-        checker = get_server_health_checker()
-        if not ok:
-            self._log(f"⚠️ Pre-check Warning: {probe_msg}")
-            self._set_stepper(f"⚠️ Warning: {probe_msg}", alert_type="warning")
-            if "busy" in probe_msg.lower():
-                checker.set_status_by_address(server, state="busy", message=probe_msg)
-            else:
-                checker.set_status_by_address(server, state="offline", message=probe_msg)
-            time.sleep(1.0)
-        else:
-            checker.set_status_by_address(server, state="online", message=probe_msg)
-
-        steps = [
-            ("UDP", "DOWNLOAD", t("fte_stepper_phase_1")),
-            ("UDP", "UPLOAD", t("fte_stepper_phase_2")),
-            ("TCP", "DOWNLOAD", t("fte_stepper_phase_3")),
-            ("TCP", "UPLOAD", t("fte_stepper_phase_4")),
-        ]
-
-        any_failed = False
-        max_retries = 2  # Allows up to 2 retries (3 attempts total per phase)
-        for proto, direction, label in steps:
-            if not self._suite_running:
-                break
-            self._set_stepper(label, alert_type="active")
-
-            def _execute_phase():
-                completed_event = threading.Event()
-                res = {}
-
-                def _done(summary):
-                    nonlocal res
-                    res = summary
-                    self.recorder.set_last_iperf_summary(summary)
-                    completed_event.set()
-
-                self.net_engine.start_iperf_test(
-                    server=server,
-                    protocol=proto,
-                    direction=direction,
-                    bandwidth=bw,
-                    duration=dur_each,
-                    on_complete=_done
-                )
-                completed_event.wait(timeout=dur_each + 8)
-                return res
-
-            phase_res = {}
-            for attempt in range(1, max_retries + 2):
-                if not self._suite_running:
-                    break
-                if attempt == 1:
-                    self._log(f"Suite Phase: {label} starting...")
-                else:
-                    self._log(f"🔄 Phase {label} : nouvelle tentative ({attempt}/{max_retries + 1})...")
-
-                phase_res = _execute_phase()
-                if phase_res.get("success", True):
-                    if attempt > 1:
-                        self._log(f"✅ Phase {label} Completed (réussie à la tentative {attempt}/{max_retries + 1}).")
-                    else:
-                        self._log(f"✅ Phase {label} Completed.")
-                    break
-                else:
-                    err = phase_res.get("error", "Connection error")
-                    if attempt <= max_retries and self._suite_running:
-                        self._log(f"⚠️ Phase {label} échouée ({err}). Pause 3s et relance ({attempt}/{max_retries} retries restants)...")
-                        time.sleep(3.0)
-                    else:
-                        any_failed = True
-                        self._log(f"❌ Phase {label} Failed après {attempt} tentative(s): {err}")
-                        self._log(f"ℹ️ Poursuite de la suite vers la phase suivante...")
-
-            # Cooldown between phases (3.0s) to allow remote iperf3 server socket cleanup
-            if self._suite_running:
-                time.sleep(3.0)
-
-        self._suite_running = False
-        self._set_test_running(False)
-        if any_failed:
-            self._set_stepper("⚠️ Suite finished with some phase errors (check log)", alert_type="warning")
-        else:
-            self._set_stepper(t("fte_stepper_idle"))
-
-        if auto_recorded and self.recorder.is_recording:
-            export_path = self.recorder.stop_session(export_format=export_fmt)
-            self._set_recording(False)
-            self._log(f"--- Full 4-Phase Suite Completed. Session data auto-saved to: {export_path} ---")
-            self._show_status(f"Suite saved: {export_path}", 5000)
-        else:
-            self._log("--- Full 4-Phase Benchmark Suite Completed ---")
-
-    def _on_start_360_audit(self, server: str, total_dur: int, bw: str):
-        self.net_engine.set_ping_target(server)
-        self._log(f"--- Starting 360° Tracking & GPS Masking Audit ({total_dur}s continuous stream) to {server} ---")
-        self._set_test_running(True)
-        self._set_stepper(t("fte_stepper_audit_360"), alert_type="audit")
-        
-        # Auto-start session recording if not currently recording
-        if not self.recorder.is_recording:
-            sess_name = f"Audit_360_Masking_{time.strftime('%Y%m%d_%H%M%S')}"
-            self.recorder.start_session(sess_name, export_format="ALL")
-            self._set_recording(True, sess_name)
-            self._log(f"Auto-started synchronized recording session '{sess_name}'.")
-
-        def _on_audit_done(summary):
-            self.recorder.set_last_iperf_summary(summary)
-            self._set_test_running(False)
-            if not summary.get("success", True):
-                err = summary.get("error", "Audit connection failed")
-                self._log(f"❌ Audit stream error: {err}")
-                self._set_stepper(f"⚠️ Audit Error: {err}", alert_type="warning")
-            else:
-                self._set_stepper(t("fte_stepper_idle"))
-                self._log("--- 360° Orbit Audit Completed. Exporting Polar Masking Data ---")
-            if self.recorder.is_recording:
-                export_path = self.recorder.stop_session(export_format="ALL")
-                self._set_recording(False)
-                self._log(f"Audit data saved to: {export_path}")
-
-        # Start continuous lightweight UDP upload probe
-        self.net_engine.start_iperf_test(
-            server=server,
-            protocol="UDP",
-            direction="UPLOAD",
-            bandwidth=bw,
-            duration=total_dur,
-            on_complete=_on_audit_done
-        )
-
-    def _on_stop_test(self):
-        self._suite_running = False
-        self.net_engine.stop_iperf_test()
-        self._set_test_running(False)
-        self._set_stepper(t("fte_stepper_idle"))
-        if self.recorder.is_recording:
-            export_path = self.recorder.stop_session()
-            self._set_recording(False)
-            if export_path:
-                self._log(f"Session data saved upon test stop: {export_path}")
-        self._log("Test stopped by user.")
-
     def _on_test_finished(self, summary: dict):
-        """Worker thread callback: safely dispatches test completion to GUI thread via Qt Signal."""
         self.test_finished_signal.emit(summary)
 
     @Slot(dict)
     def _apply_test_finished(self, summary: dict):
-        """Executes safely on the main Qt GUI thread."""
         self.recorder.set_last_iperf_summary(summary)
+        if self.net_engine._auto_cycle_running:
+            return
         self._set_test_running(False)
-        is_ok = summary.get("success", True)
-        checker = get_server_health_checker()
-        server_target = self.ctrl_panel.edit_server.text().strip()
-        if is_ok:
-            self._set_stepper(t("fte_stepper_idle"))
-            self._log(f"✅ Test completed ({summary.get('protocol', 'TEST')} {summary.get('direction', '')}).")
-            checker.set_status_by_address(server_target, state="online", message="Test completed successfully")
-        else:
-            err = summary.get("error", "iperf3 connection failed")
-            if "busy" in err.lower():
-                diag = f"Serveur iperf3 distant occupé. Les serveurs publics sont mono-client (1 seul test mondial à la fois). Réessayez dans 30s ou activez 'Serveur local iperf3 (127.0.0.1)'."
-                self._set_stepper("⚠️ Serveur distant occupé", alert_type="warning")
-                self._log(f"⚠️ {diag}")
-                checker.set_status_by_address(server_target, state="busy", message="Serveur distant occupé")
-            elif "timed out" in err.lower() or "unable to connect" in err.lower():
-                diag = f"Connexion impossible au serveur {server_target} (délai dépassé ou port 5201 filtré par pare-feu / FAI)."
-                self._set_stepper("⚠️ Timeout connexion", alert_type="warning")
-                self._log(f"❌ {diag}")
-                checker.set_status_by_address(server_target, state="offline", message="Timeout / Port 5201 fermé")
-            else:
-                self._set_stepper(f"⚠️ Erreur test: {err}", alert_type="warning")
-                self._log(f"❌ Test Failed: {err}")
-                checker.set_status_by_address(server_target, state="offline", message=err)
+        if self.recorder.is_recording:
+            export_path = self.recorder.stop_session()
+            if export_path:
+                kb = self.recorder.last_compressed_bytes / 1024.0 if self.recorder.last_compressed_bytes else 0.0
+                self._log(f"✅ Archive saved: {export_path} ({kb:.1f} KB)")
+                self._show_status(f"✅ Saved: {os.path.basename(export_path)} ({kb:.1f} KB)", 6000)
 
     def _on_constellation_changed(self, name: str, force_download: bool):
-        self._log(f"Loading constellation '{name}' (Force download: {force_download})...")
-        
+        # Automatically refresh from CelesTrak if not yet refreshed in this session
+        should_force = force_download or (not self.sat_engine.was_refreshed_online(name))
+        self._log(f"Syncing TLE constellation '{name}' (Online CelesTrak: {should_force})...")
+
         def _load_async():
-            cnt = self.sat_engine.load_constellation(name, force_download=force_download)
-            self._log(f"Loaded {cnt} satellites for {name}.")
+            cnt = self.sat_engine.load_constellation(name, force_download=should_force)
+            self._log(f"🛰️ TLE {name} active ({cnt} satellites).")
+            self._show_status(f"🛰️ TLE {name} active ({cnt} satellites)", 4000)
             self._update_satellite_positions()
             self.constellation_updated_signal.emit(cnt, name)
 
         threading.Thread(target=_load_async, daemon=True).start()
 
-    def _on_record_toggle(self, start: bool, session_name: str, export_format: str):
-        if start:
-            self.recorder.start_session(session_name, export_format=export_format)
-            self._set_recording(True, session_name)
-            self._log(f"Started recording session '{session_name}' (Format: {export_format}).")
-            self._show_status(t("recording_status"))
-        else:
-            export_path = self.recorder.stop_session(export_format=export_format)
-            self._set_recording(False)
-            self._log(f"Stopped recording. Exported session data to: {export_path}")
-            self._show_status(f"Session saved: {export_path}", 5000)
-            if export_path:
-                QMessageBox.information(self, "Export Complete", f"Session saved successfully ({export_format}):\n{export_path}")
-
     def is_benchmarking(self) -> bool:
-        """Returns True when a benchmark test or suite is active to pause background map downloads."""
         return self._suite_running or getattr(self.net_engine, "_test_running", False)
 
     def closeEvent(self, event):

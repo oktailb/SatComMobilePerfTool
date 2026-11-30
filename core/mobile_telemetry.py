@@ -92,8 +92,8 @@ def ensure_ssl_certificate() -> tuple[Optional[str], Optional[str]]:
     Ensures a valid self-signed SSL certificate exists in assets/ssl.
     Generates a new 10-year validity certificate with SAN for localhost and LAN IPs if missing.
     """
-    ssl_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "assets", "ssl"))
-    os.makedirs(ssl_dir, exist_ok=True)
+    from core.paths import get_writable_dir
+    ssl_dir = get_writable_dir("assets", "ssl", seed_from_bundle=True)
     cert_path = os.path.join(ssl_dir, "bench_cert.pem")
     key_path = os.path.join(ssl_dir, "bench_key.pem")
 

@@ -74,9 +74,9 @@ class RealtimeChartsWidget(QWidget):
         self.lbl_unit_bw.setStyleSheet("font-size: 11px; font-weight: bold; color: #94a3b8;")
         card1_layout.addWidget(self.lbl_unit_bw)
 
-        self.lbl_peak_bw = QLabel("Peak: 0.0 Kbps")
+        self.lbl_peak_bw = QLabel("Moy 15s: 0.0 | Tot: 0.0")
         self.lbl_peak_bw.setAlignment(Qt.AlignCenter)
-        self.lbl_peak_bw.setStyleSheet("font-size: 8px; color: #64748b; margin-top: 2px;")
+        self.lbl_peak_bw.setStyleSheet("font-size: 9px; font-weight: bold; color: #7dd3fc; margin-top: 2px;")
         card1_layout.addWidget(self.lbl_peak_bw)
 
         row1.addWidget(self.card_bw, stretch=1)
@@ -288,11 +288,14 @@ class RealtimeChartsWidget(QWidget):
         # Packet loss is strictly framed between 0% and 100%
         self.plot_loss.setYRange(0.0, 100.0, padding=0.0)
 
-        # Update live numerical gauge cards on the right
+        # Update live numerical gauge cards on the right (including 15s sliding & total averages)
         self.lbl_val_bw.setText(f"{safe_bw:.1f}")
-        if safe_bw > self._peak_bw:
-            self._peak_bw = safe_bw
-            self.lbl_peak_bw.setText(f"Peak: {self._peak_bw:.1f} Kbps")
+        bw_list = [v for v in self.bw_data if v > 0]
+        bw_15s = list(self.bw_data)[-15:]
+        bw_15s_pos = [v for v in bw_15s if v > 0]
+        avg_15s_bw = (sum(bw_15s_pos) / len(bw_15s_pos)) if bw_15s_pos else 0.0
+        avg_tot_bw = (sum(bw_list) / len(bw_list)) if bw_list else 0.0
+        self.lbl_peak_bw.setText(f"Moy 15s: {avg_15s_bw:.0f}\nMoy Tot: {avg_tot_bw:.0f} Kbps")
 
         if rtt_ms >= 0:
             self.lbl_val_rtt.setText(f"{rtt_ms:.0f}")
@@ -301,7 +304,9 @@ class RealtimeChartsWidget(QWidget):
             self.lbl_val_rtt.setText("TIMEOUT")
             self.lbl_val_rtt.setStyleSheet("font-size: 13pt; font-weight: bold; color: #ef4444;")
 
-        self.lbl_val_jitter.setText(f"Jitter: {safe_jitter:.1f} ms")
+        rtt_15s = list(self.rtt_data)[-15:]
+        avg_15s_rtt = (sum(rtt_15s) / len(rtt_15s)) if rtt_15s else 0.0
+        self.lbl_val_jitter.setText(f"Jit: {safe_jitter:.1f}ms | Moy 15s: {avg_15s_rtt:.0f}ms")
 
         self.lbl_val_loss.setText(f"{safe_loss:.1f} %")
         if safe_loss > 0.0:
@@ -309,7 +314,9 @@ class RealtimeChartsWidget(QWidget):
         else:
             self.lbl_val_loss.setStyleSheet("font-size: 20pt; font-weight: bold; color: #10b981;")
 
-        self.lbl_val_retrans.setText(f"Retrans: {safe_retrans}")
+        loss_15s = list(self.loss_data)[-15:]
+        avg_15s_loss = (sum(loss_15s) / len(loss_15s)) if loss_15s else 0.0
+        self.lbl_val_retrans.setText(f"Retr: {safe_retrans} | Moy 15s: {avg_15s_loss:.1f}%")
 
     def reset(self):
         self.x_data.clear()

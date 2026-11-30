@@ -1,15 +1,16 @@
 """
-Attitude, Scenario & SatCom Constellation Configuration Widget
-Provides flight simulation scenario selection, SatCom constellation configuration (TLE update),
-and GPS coordinates / Airbus Helicopters site presets.
-Supports dynamic internationalization (EN, FR, JA).
+Constellation, Cockpit Tare & GPS Position Widget
+Streamlined to match the flight philosophy:
+- SatCom Constellation selector (Starlink, OneWeb, Iridium NEXT, GPS) with automatic & manual online TLE update
+- 1-Click Cockpit Mounting Tare (0° Pitch/Roll calibration)
+- GPS coordinates readout & Airbus Helicopters base presets (for ground bench testing when no phone GPS is streaming)
 """
 
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QLabel,
     QDoubleSpinBox, QComboBox, QGroupBox, QPushButton
 )
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import Signal
 from core.telemetry import AttitudeState, TelemetryManager
 from core.i18n import t, register_language_listener
 
@@ -28,11 +29,11 @@ AIRBUS_HELICOPTERS_SITES = {
 
 class AttitudeControlWidget(QWidget):
     constellation_changed = Signal(str, bool)  # name, force_download
+    tare_calibrated = Signal()
 
     def __init__(self, telemetry_mgr: TelemetryManager, parent=None):
         super().__init__(parent)
         self.telemetry_mgr = telemetry_mgr
-        self._updating_site = False
         self._init_ui()
         self.retranslate_ui()
         register_language_listener(lambda _: self.retranslate_ui())
@@ -40,17 +41,9 @@ class AttitudeControlWidget(QWidget):
     def _init_ui(self):
         main_layout = QVBoxLayout(self)
         main_layout.setContentsMargins(4, 4, 4, 4)
-        main_layout.setSpacing(8)
+        main_layout.setSpacing(6)
 
-        # 1. Flight / Bench Scenario Selector
-        self.grp_scenario = QGroupBox()
-        scen_layout = QHBoxLayout(self.grp_scenario)
-        self.combo_scenario = QComboBox()
-        self.combo_scenario.activated.connect(self._on_scenario_changed)
-        scen_layout.addWidget(self.combo_scenario)
-        main_layout.addWidget(self.grp_scenario)
-
-        # 2. SatCom Constellation Configuration (relocated here)
+        # 1. SatCom Constellation Configuration & Cockpit Tare
         self.grp_sat = QGroupBox()
         sat_vlayout = QVBoxLayout(self.grp_sat)
         sat_vlayout.setContentsMargins(6, 6, 6, 6)
@@ -68,11 +61,24 @@ class AttitudeControlWidget(QWidget):
         sat_row.addWidget(self.combo_constellation, stretch=2)
 
         self.btn_update_tle = QPushButton()
-        self.btn_update_tle.setStyleSheet("background-color: #0284c7; color: white; font-weight: bold; padding: 3px 8px; border-radius: 4px;")
+        self.btn_update_tle.setStyleSheet(
+            "background-color: #0284c7; color: white; font-weight: bold; padding: 4px 8px; border-radius: 4px;"
+        )
         self.btn_update_tle.clicked.connect(
             lambda: self.constellation_changed.emit(self.combo_constellation.currentText(), True)
         )
         sat_row.addWidget(self.btn_update_tle, stretch=1)
+
+        self.btn_tare = QPushButton("🎯 Tare 0°")
+        self.btn_tare.setStyleSheet(
+            "background-color: #059669; color: white; font-weight: bold; padding: 4px 8px; border-radius: 4px;"
+        )
+        self.btn_tare.clicked.connect(self._on_tare_clicked)
+        sat_row.addWidget(self.btn_tare, stretch=1)
+
+        self.btn_reset_tare = QPushButton("⟲ Reset Tare")
+        self.btn_reset_tare.clicked.connect(self._on_reset_tare_clicked)
+        sat_row.addWidget(self.btn_reset_tare)
         sat_vlayout.addLayout(sat_row)
 
         self.lbl_sat_count = QLabel("Loaded: 288 satellites")
@@ -81,19 +87,18 @@ class AttitudeControlWidget(QWidget):
 
         main_layout.addWidget(self.grp_sat)
 
-        # 3. Position GPS (Airbus Helicopters Sites Presets)
+        # 2. Position GPS (Live Smartphone GPS or Airbus Helicopters Site Preset)
         self.grp_pos = QGroupBox()
         grid_pos = QGridLayout(self.grp_pos)
+        grid_pos.setContentsMargins(6, 6, 6, 6)
 
-        # Preset Sites Selector
         self.lbl_site = QLabel()
         grid_pos.addWidget(self.lbl_site, 0, 0)
         self.combo_site = QComboBox()
         self.combo_site.addItems(list(AIRBUS_HELICOPTERS_SITES.keys()))
         self.combo_site.activated.connect(self._on_site_activated)
-        grid_pos.addWidget(self.combo_site, 0, 1, 1, 3)
+        grid_pos.addWidget(self.combo_site, 0, 1, 1, 5)
 
-        # Coordinates (Lat, Lon, Alt)
         grid_pos.addWidget(QLabel("Lat:"), 1, 0)
         self.spin_lat = QDoubleSpinBox()
         self.spin_lat.setRange(-90.0, 90.0)
@@ -110,36 +115,30 @@ class AttitudeControlWidget(QWidget):
         self.spin_lon.valueChanged.connect(self._on_pos_spin_changed)
         grid_pos.addWidget(self.spin_lon, 1, 3)
 
-        grid_pos.addWidget(QLabel("Alt (m):"), 2, 0)
+        grid_pos.addWidget(QLabel("Alt (m):"), 1, 4)
         self.spin_alt = QDoubleSpinBox()
         self.spin_alt.setRange(0, 10000)
         self.spin_alt.setValue(30.0)
         self.spin_alt.valueChanged.connect(self._on_pos_spin_changed)
-        grid_pos.addWidget(self.spin_alt, 2, 1)
+        grid_pos.addWidget(self.spin_alt, 1, 5)
 
         main_layout.addWidget(self.grp_pos)
 
+    def _on_tare_clicked(self):
+        self.telemetry_mgr.calibrate_pitch_roll_tare()
+        self.tare_calibrated.emit()
+
+    def _on_reset_tare_clicked(self):
+        self.telemetry_mgr.reset_tare()
+        self.tare_calibrated.emit()
+
     def set_constellation_info(self, count: int, name: str):
-        """Updates the loaded satellite count status label."""
-        self.lbl_sat_count.setText(f"Loaded: {count} satellites ({name})")
+        self.lbl_sat_count.setText(f"Constellation active : {name} ({count} satellites TLE)")
 
     def retranslate_ui(self):
-        self.grp_scenario.setTitle(t("sim_profiles"))
-        cur_scen = self.combo_scenario.currentIndex()
-        self.combo_scenario.clear()
-        self.combo_scenario.addItems([
-            t("sim_manual"),
-            t("sim_yaw_360"),
-            t("sim_pitch_osc"),
-            t("sim_bank_turn")
-        ])
-        if cur_scen >= 0:
-            self.combo_scenario.setCurrentIndex(cur_scen)
-
-        self.grp_sat.setTitle("🛰️ " + t("constellation_label").replace(":", "").strip())
+        self.grp_sat.setTitle("🛰️ " + t("constellation_label").replace(":", "").strip() + " & Tare Cabine")
         self.lbl_constellation.setText(t("constellation_label"))
         self.btn_update_tle.setText(t("btn_force_tle"))
-
         self.grp_pos.setTitle(t("site_label").replace(":", "").strip())
         self.lbl_site.setText(t("site_label"))
 
@@ -172,18 +171,7 @@ class AttitudeControlWidget(QWidget):
             alt_m=self.spin_alt.value()
         )
 
-    def _on_scenario_changed(self, idx):
-        if idx == 0:
-            self.telemetry_mgr.stop_flight_simulation()
-        elif idx == 1:
-            self.telemetry_mgr.start_flight_simulation("360_YAW_SCAN", speed_factor=1.0)
-        elif idx == 2:
-            self.telemetry_mgr.start_flight_simulation("PITCH_OSCILLATION", speed_factor=1.0)
-        elif idx == 3:
-            self.telemetry_mgr.start_flight_simulation("ROLL_BANK_TURN", speed_factor=1.0)
-
     def sync_from_state(self, state: AttitudeState):
-        # Sync GPS coordinates if altered externally
         if not self.spin_lat.hasFocus():
             self.spin_lat.blockSignals(True)
             self.spin_lat.setValue(state.lat)
@@ -199,7 +187,6 @@ class AttitudeControlWidget(QWidget):
             self.spin_alt.setValue(state.alt_m)
             self.spin_alt.blockSignals(False)
 
-        # Update Site Preset selector to reflect live mobile GPS if coordinates diverge from preset
         cur_site = self.combo_site.currentText()
         preset_coords = AIRBUS_HELICOPTERS_SITES.get(cur_site)
         if preset_coords:

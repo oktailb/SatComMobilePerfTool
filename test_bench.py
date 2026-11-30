@@ -108,6 +108,14 @@ def test_full_pipeline():
     assert "IRIDIUM" in v1_data.get("TelemetrieSynchrone", {}).get("SatelliteCible", "")
     print(f"    Verified Iridium target satellite in Legacy V1: {v1_data['TelemetrieSynchrone']['SatelliteCible']}")
 
+    # Validate 78-column CSV and compressed .tar.gz archive
+    assert rec.last_exported_tar_gz_path and os.path.exists(rec.last_exported_tar_gz_path)
+    print(f"    Validated compressed .tar.gz archive: {rec.last_exported_tar_gz_path} ({rec.last_compressed_bytes} bytes)")
+    s0 = rec.samples[0]
+    assert hasattr(s0, "sat_ecef_x_km") and hasattr(s0, "sat_doppler_shift_hz") and hasattr(s0, "sat_fspl_db")
+    assert hasattr(s0, "heli_crab_angle_deg") and hasattr(s0, "throughput_kbps")
+    print("    Validated 78-column unified Android/Python telemetry schema (ECEF, Doppler, FSPL, Crab Angle, Kbps).")
+
     # 4. Test Network Interface Binding
     print("\n[5] Testing SatCom Network Interface Binding...")
     net_eng = NetworkBenchmarkEngine()
@@ -134,7 +142,8 @@ def test_full_pipeline():
     p_tokyo = find_preset_by_id("jp_tokyo_hist")
     assert p_tokyo is not None
     st_tokyo = checker._probe_preset_tcp(p_tokyo)
-    print(f"    Tokyo Server Status: {st_tokyo.icon} {st_tokyo.state.upper()} (RTT: {st_tokyo.rtt_ms:.1f} ms)")
+    rtt_str = f"{st_tokyo.rtt_ms:.1f} ms" if st_tokyo.rtt_ms is not None else "N/A"
+    print(f"    Tokyo Server Status: {st_tokyo.icon} {st_tokyo.state.upper()} (RTT: {rtt_str})")
     assert st_tokyo.state in ("online", "offline", "busy")
     p_local = find_preset_by_id("local_loopback")
     st_local = checker._probe_preset_tcp(p_local)

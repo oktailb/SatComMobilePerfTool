@@ -6,15 +6,18 @@ import 'package:share_plus/share_plus.dart';
 import 'package:satcom_mobile_perf/domain/models/session_models.dart';
 
 /// Raw Flight Telemetry Recorder ("Black-Box" Philosophy).
-/// Records every available aircraft attitude, GPS, orbital satellite
-/// positional/angular/RF, and network metric at each tick, and compresses
-/// the session (CSV + JSON) into a compact `.tar.gz` archive using Android/Dart's
-/// native C-level `zlib` (`GZipCodec(level: 9)` — zero external dependencies).
+/// Thread/async-safe export pipeline:
+/// - Snapshots samples immediately upon STOP so data can never be lost or cleared mid-export.
+/// - Limits `all_visible_satellites` to the top 8 relevant satellites so JSON files remain compact.
+/// - Awaits any ongoing compression if the user taps "Exporter .tar.gz" right after STOP.
 class RawFlightRecorderService {
   final List<CorrelatedSample> _samples = [];
   bool _isRecording = false;
+  bool _isExporting = false;
   DateTime? _sessionStartTime;
   String _sessionTag = 'Flight_Raw_Bench';
+
+  Future<String?>? _ongoingExportFuture;
 
   String? lastExportedTarGzPath;
   String? lastExportedCsvPath;
@@ -23,6 +26,7 @@ class RawFlightRecorderService {
   int lastCompressedBytes = 0;
 
   bool get isRecording => _isRecording;
+  bool get isExporting => _isExporting;
   int get sampleCount => _samples.length;
   DateTime? get sessionStartTime => _sessionStartTime;
 
@@ -38,16 +42,43 @@ class RawFlightRecorderService {
     _samples.add(sample);
   }
 
-  /// Stops recording, writes the raw CSV and JSON files, and compresses both
-  /// into a single high-ratio `.tar.gz` archive (GZip level 9) for sharing.
-  Future<String?> stopAndExportCompressed() async {
+  /// Stops recording immediately, snapshots collected samples in memory,
+  /// and compresses CSV + JSON into `.tar.gz`.
+  /// If an export is already running, returns the ongoing Future.
+  Future<String?> stopAndExportCompressed() {
+    if (_ongoingExportFuture != null) {
+      return _ongoingExportFuture!;
+    }
     _isRecording = false;
-    if (_samples.isEmpty) return null;
+    if (_samples.isEmpty) return Future.value(null);
 
+    // Take an immutable snapshot immediately so _samples can never be lost
+    final snapshotSamples = List<CorrelatedSample>.from(_samples);
+    final snapshotTag = _sessionTag;
+    final snapshotStart = _sessionStartTime ?? DateTime.now().toUtc();
+
+    _isExporting = true;
+    _ongoingExportFuture = _performExport(
+      snapshotSamples,
+      snapshotTag,
+      snapshotStart,
+    ).whenComplete(() {
+      _isExporting = false;
+      _ongoingExportFuture = null;
+    });
+
+    return _ongoingExportFuture!;
+  }
+
+  Future<String?> _performExport(
+    List<CorrelatedSample> samples,
+    String sessionTag,
+    DateTime startTimeUtc,
+  ) async {
     try {
       final dir = await getApplicationDocumentsDirectory();
-      final ts = _formatTimestamp(_sessionStartTime ?? DateTime.now().toUtc());
-      final baseName = '${_sessionTag}_$ts';
+      final ts = _formatTimestamp(startTimeUtc);
+      final baseName = '${sessionTag}_$ts';
 
       final csvFileName = '$baseName.csv';
       final jsonFileName = '$baseName.json';
@@ -58,7 +89,7 @@ class RawFlightRecorderService {
       // 1. Build CSV payload (78 positional, angular, kinematic, RF & network columns)
       final csvBuffer = StringBuffer();
       csvBuffer.writeln(CorrelatedSample.csvHeaders.join(','));
-      for (final s in _samples) {
+      for (final s in samples) {
         final row = s.toCsvRow().map((val) {
           if (val == null) return '';
           final str = val.toString();
@@ -72,26 +103,26 @@ class RawFlightRecorderService {
       final csvBytes = utf8.encode(csvBuffer.toString());
       await csvFile.writeAsBytes(csvBytes, flush: true);
 
-      // 2. Build Enriched JSON v2 payload (includes full `all_visible_satellites` array)
+      // 2. Build Compact Enriched JSON v2 payload (top 8 relevant satellites per tick)
       final jsonPayload = {
         'schema_version': '2.2-raw-flight',
-        'session_name': _sessionTag,
-        'start_time_utc': _sessionStartTime?.toIso8601String(),
+        'session_name': sessionTag,
+        'start_time_utc': startTimeUtc.toIso8601String(),
         'end_time_utc': DateTime.now().toUtc().toIso8601String(),
-        'sample_count': _samples.length,
+        'sample_count': samples.length,
+        'max_relevant_satellites_per_sample': 8,
         'columns_recorded': CorrelatedSample.csvHeaders,
-        'samples': _samples.map((s) => s.toJson()).toList(),
+        'samples': samples.map((s) => s.toJson()).toList(),
       };
-      final jsonBytes = utf8.encode(const JsonEncoder.withIndent('  ').convert(jsonPayload));
+      final jsonBytes = utf8.encode(jsonEncode(jsonPayload));
       await jsonFile.writeAsBytes(jsonBytes, flush: true);
 
-      // 3. Pack both CSV and JSON into a standard POSIX TAR stream and compress
-      //    with native Dart/Android ZLib at maximum compression level (level 9).
+      // 3. Pack CSV + JSON into a POSIX TAR stream and compress with native ZLib (level 6 for fast mobile response)
       final tarBytes = _buildTarArchive({
         csvFileName: Uint8List.fromList(csvBytes),
         jsonFileName: Uint8List.fromList(jsonBytes),
       });
-      final gzipCodec = GZipCodec(level: ZLibOption.maxLevel);
+      final gzipCodec = GZipCodec(level: 6);
       final compressedBytes = gzipCodec.encode(tarBytes);
       await tarGzFile.writeAsBytes(compressedBytes, flush: true);
 
@@ -108,7 +139,14 @@ class RawFlightRecorderService {
   }
 
   /// Opens the native Android share sheet with the compressed `.tar.gz` archive.
+  /// If an export is currently finalizing, waits for it to finish before sharing!
   Future<bool> shareLastSessionFiles() async {
+    if (_ongoingExportFuture != null) {
+      await _ongoingExportFuture;
+    } else if (_isRecording && _samples.isNotEmpty) {
+      await stopAndExportCompressed();
+    }
+
     if (lastExportedTarGzPath != null && File(lastExportedTarGzPath!).existsSync()) {
       final ratio = lastRawBytes > 0
           ? ((1.0 - lastCompressedBytes / lastRawBytes) * 100.0).toStringAsFixed(0)
@@ -117,14 +155,13 @@ class RawFlightRecorderService {
       await Share.shareXFiles(
         [XFile(lastExportedTarGzPath!, mimeType: 'application/gzip')],
         subject: 'SatCom Flight Raw Telemetry ($_sessionTag)',
-        text: 'Archive brute de vol SatCom compressée ($kb Ko, -$ratio% — contient CSV 78 colonnes + JSON complet).',
+        text: 'Archive brute de vol SatCom compressée ($kb Ko, -$ratio% — contient CSV 78 colonnes + JSON Top 8 satellites).',
       );
       return true;
     }
     return false;
   }
 
-  /// Builds a standard POSIX ustar `.tar` byte buffer in pure Dart (zero dependencies).
   static Uint8List _buildTarArchive(Map<String, Uint8List> files) {
     final builder = BytesBuilder(copy: false);
     final mtimeOctal = (DateTime.now().millisecondsSinceEpoch ~/ 1000)
@@ -134,17 +171,16 @@ class RawFlightRecorderService {
     for (final entry in files.entries) {
       final header = Uint8List(512);
       _writeAscii(header, 0, entry.key, 100);
-      _writeAscii(header, 100, '0000644\x00', 8); // File mode
-      _writeAscii(header, 108, '0000000\x00', 8); // UID
-      _writeAscii(header, 116, '0000000\x00', 8); // GID
+      _writeAscii(header, 100, '0000644\x00', 8);
+      _writeAscii(header, 108, '0000000\x00', 8);
+      _writeAscii(header, 116, '0000000\x00', 8);
       final sizeOctal = entry.value.length.toRadixString(8).padLeft(11, '0');
       _writeAscii(header, 124, '$sizeOctal\x00', 12);
       _writeAscii(header, 136, '$mtimeOctal\x00', 12);
-      // Fill checksum field with spaces before computing
       for (int i = 148; i < 156; i++) {
         header[i] = 0x20;
       }
-      header[156] = 0x30; // Typeflag '0' (regular file)
+      header[156] = 0x30;
       _writeAscii(header, 257, 'ustar\x00', 6);
       _writeAscii(header, 263, '00', 2);
 
@@ -164,7 +200,6 @@ class RawFlightRecorderService {
       }
     }
 
-    // Two 512-byte zero blocks mark the end of a TAR archive
     builder.add(Uint8List(1024));
     return builder.takeBytes();
   }

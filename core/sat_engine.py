@@ -1,16 +1,16 @@
 """
 Satellite Geometry and Orbital Tracking Engine using Skyfield
-Computes real-time satellite positions, body-frame relative angles for helicopters,
-and physical obstruction/rotor masking models.
+Computes real-time satellite positions, ECEF state vectors, sub-satellite geodetic coordinates,
+Doppler shift, Free-Space Path Loss (FSPL), propagation delay, body-frame relative angles
+for helicopters, and physical obstruction/rotor masking models.
 """
 
 import os
 import math
-import time
 import requests
 import numpy as np
-from datetime import datetime, timezone
 from skyfield.api import load, wgs84, EarthSatellite
+from skyfield.framelib import itrs
 
 # Built-in offline fallback TLEs for all constellations (used when offline or network unreachable)
 OFFLINE_STARLINK_TLES = """
@@ -118,17 +118,33 @@ CONSTELLATION_URLS = {
 class SatelliteGeometryEngine:
     def __init__(self, cache_dir: str = None):
         if cache_dir is None:
-            self.cache_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "assets", "tle"))
+            from core.paths import get_writable_dir
+            self.cache_dir = get_writable_dir("assets", "tle", seed_from_bundle=True)
         else:
             self.cache_dir = cache_dir
-        os.makedirs(self.cache_dir, exist_ok=True)
+            os.makedirs(self.cache_dir, exist_ok=True)
         self.ts = load.timescale(builtin=True)
         self.satellites = []
         self.current_constellation = "Starlink"
+        self._refreshed_online_session: set[str] = set()
         self.load_constellation("Starlink")
 
+    @staticmethod
+    def carrier_frequency_ghz(constellation: str) -> float:
+        c = constellation.lower()
+        if "starlink" in c or "oneweb" in c:
+            return 11.7
+        if "iridium" in c:
+            return 1.621
+        if "gps" in c:
+            return 1.57542
+        return 11.7
+
+    def was_refreshed_online(self, name: str) -> bool:
+        return name in self._refreshed_online_session
+
     def load_constellation(self, name: str = "Starlink", force_download: bool = False):
-        """Loads TLE data from cache or online API with constellation-specific offline fallbacks."""
+        """Loads TLE data from cache or online CelesTrak API with constellation-specific offline fallbacks."""
         self.current_constellation = name
         cache_file = os.path.join(self.cache_dir, f"{name.replace(' ', '_').lower()}.tle")
         tle_content = None
@@ -138,7 +154,6 @@ class SatelliteGeometryEngine:
             try:
                 with open(cache_file, "r", encoding="utf-8") as f:
                     content = f.read()
-                    # Validate content is not empty and matches requested constellation
                     if len(content) > 100:
                         tle_content = content
             except Exception:
@@ -149,25 +164,40 @@ class SatelliteGeometryEngine:
             url = CONSTELLATION_URLS.get(name)
             if url:
                 try:
-                    resp = requests.get(url, timeout=3.0, headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"})
+                    resp = requests.get(
+                        url,
+                        timeout=4.0,
+                        headers={"User-Agent": "SatComFlightBench/2.2"}
+                    )
                     if resp.status_code == 200 and len(resp.text) > 100:
                         tle_content = resp.text
+                        self._refreshed_online_session.add(name)
                         with open(cache_file, "w", encoding="utf-8") as f:
                             f.write(tle_content)
                 except Exception:
                     pass
 
-        # 3. Fallback to constellation-specific embedded TLEs if still empty
+        # 3. If forced online download failed, fall back to existing cache file before hardcoded fallback
+        if tle_content is None and os.path.exists(cache_file):
+            try:
+                with open(cache_file, "r", encoding="utf-8") as f:
+                    content = f.read()
+                    if len(content) > 100:
+                        tle_content = content
+            except Exception:
+                pass
+
+        # 4. Fallback to constellation-specific embedded TLEs if still empty
         if tle_content is None or len(tle_content) < 100:
             tle_content = OFFLINE_FALLBACKS.get(name, OFFLINE_STARLINK_TLES)
 
         # Parse satellites
         lines = [line.strip() for line in tle_content.splitlines() if line.strip()]
         sats = []
-        for i in range(0, len(lines) - 2, 3):
-            if lines[i+1].startswith("1 ") and lines[i+2].startswith("2 "):
+        for i in range(0, len(lines) - 2):
+            if lines[i + 1].startswith("1 ") and lines[i + 2].startswith("2 "):
                 try:
-                    sat = EarthSatellite(lines[i+1], lines[i+2], lines[i], self.ts)
+                    sat = EarthSatellite(lines[i + 1], lines[i + 2], lines[i], self.ts)
                     sats.append(sat)
                 except Exception:
                     continue
@@ -178,9 +208,6 @@ class SatelliteGeometryEngine:
     def euler_to_rotation_matrix(heading_deg: float, pitch_deg: float, roll_deg: float) -> np.ndarray:
         """
         Calculates rotation matrix from Local NED (North-East-Down) to Aircraft Body Frame.
-        Heading (psi): clockwise from North
-        Pitch (theta): nose up positive
-        Roll (phi): right wing down positive
         Convention: Z-Y-X (yaw-pitch-roll)
         """
         psi = math.radians(heading_deg)
@@ -205,43 +232,43 @@ class SatelliteGeometryEngine:
             [0, -math.sin(phi), math.cos(phi)]
         ])
 
-        # R_ned_to_body = Rx * Ry * Rz
         return Rx @ Ry @ Rz
 
     @staticmethod
     def check_masking(rel_az_deg: float, rel_el_deg: float,
                       rotor_mask_min_el: float = 60.0,
-                      fuselage_mask_min_el: float = 10.0) -> tuple[bool, str]:
+                      fuselage_mask_min_el: float = 10.0) -> tuple[bool, bool, str]:
         """
         Assesses if line of sight is obstructed by helicopter structure.
-        - Rotor plane / overhead mask: Satellites at high relative elevation (> 60 deg)
-          intercept the main rotor blade sweep area.
-        - Tail boom mask: Rear sector (+/- 20 deg around 180 deg) below 25 deg el.
-        - Cabin / Fuselage mask: Below fuselage mask threshold.
+        Returns (is_masked, in_rotor_zone, mask_status).
         """
         if rel_el_deg < fuselage_mask_min_el:
-            return True, f"Fuselage/Horizon Mask (< {fuselage_mask_min_el}°)"
-        
-        # Tail boom obstruction: rel_az around 180 +/- 20 deg, el < 25
-        if 160 <= rel_az_deg <= 200 and rel_el_deg < 25.0:
-            return True, "Tail Boom / Empennage Mask"
+            return True, False, f"Fuselage/Horizon Mask (<{fuselage_mask_min_el:.0f}°)"
 
-        # Rotor blade interference zone
+        if 160.0 <= rel_az_deg <= 200.0 and rel_el_deg < 25.0:
+            return True, False, "Tail Boom / Empennage Mask"
+
         if rel_el_deg >= rotor_mask_min_el:
-            return False, "Main Rotor Blade Sweep (Doppler/Micro-cuts risk)"
+            return False, True, f"Main Rotor Blade Sweep (>={rotor_mask_min_el:.0f}°)"
 
-        return False, "Clear Line of Sight"
+        return False, False, "Clear Line of Sight"
+
+    # Maximum number of most relevant visible satellites (highest elevation / closest slant range)
+    # retained for display and JSON/CSV recording to avoid map clutter and oversized output files.
+    MAX_RELEVANT_SATELLITES = 8
 
     def compute_visible_satellites(self,
                                    lat: float, lon: float, alt_m: float,
                                    heading_deg: float = 0.0,
                                    pitch_deg: float = 0.0,
                                    roll_deg: float = 0.0,
-                                   min_elevation_deg: float = 15.0,
+                                   min_elevation_deg: float = 5.0,
                                    antenna_boresight_el_deg: float = 90.0,
-                                   antenna_boresight_az_deg: float = 0.0) -> list[dict]:
+                                   antenna_boresight_az_deg: float = 0.0,
+                                   max_satellites: int = MAX_RELEVANT_SATELLITES) -> list[dict]:
         """
-        Computes topocentric and helicopter body-frame coordinates for all visible satellites.
+        Computes complete topocentric, ECEF, sub-satellite geodetic, RF link budget,
+        and helicopter body-frame coordinates for all visible satellites.
         Returns sorted list (best elevation first).
         """
         if not self.satellites:
@@ -251,14 +278,20 @@ class SatelliteGeometryEngine:
         observer = wgs84.latlon(lat, lon, elevation_m=alt_m)
         R_ned_to_body = self.euler_to_rotation_matrix(heading_deg, pitch_deg, roll_deg)
 
-        # Antenna boresight unit vector in Body Frame
-        # Default 90 deg el = pointing straight UP (Z_body = -1)
         bs_az_rad = math.radians(antenna_boresight_az_deg)
         bs_el_rad = math.radians(antenna_boresight_el_deg)
-        bs_body_x = math.cos(bs_el_rad) * math.cos(bs_az_rad)
-        bs_body_y = math.cos(bs_el_rad) * math.sin(bs_az_rad)
-        bs_body_z = -math.sin(bs_el_rad)
-        bs_vec = np.array([bs_body_x, bs_body_y, bs_body_z])
+        bs_vec = np.array([
+            math.cos(bs_el_rad) * math.cos(bs_az_rad),
+            math.cos(bs_el_rad) * math.sin(bs_az_rad),
+            -math.sin(bs_el_rad)
+        ])
+
+        freq_ghz = self.carrier_frequency_ghz(self.current_constellation)
+        c_km_s = 299792.458
+        obs_lat_rad = math.radians(lat)
+        obs_lon_rad = math.radians(lon)
+        sin_lat = math.sin(obs_lat_rad)
+        cos_lat = math.cos(obs_lat_rad)
 
         results = []
         for sat in self.satellites:
@@ -266,11 +299,41 @@ class SatelliteGeometryEngine:
                 diff = sat - observer
                 topocentric = diff.at(t_now)
                 alt, az, distance = topocentric.altaz()
-                el_deg = alt.degrees
-                az_deg = az.degrees
+                el_deg = float(alt.degrees)
 
                 if el_deg < min_elevation_deg:
                     continue
+
+                az_deg = float(az.degrees)
+                dist_km = max(1.0, float(distance.km))
+
+                # Geocentric & ITRS (ECEF) position (km) and velocity (km/s)
+                geocentric = sat.at(t_now)
+                pos_itrs, vel_itrs = geocentric.frame_xyz_and_velocity(itrs)
+                ecef_x, ecef_y, ecef_z = [float(v) for v in pos_itrs.km]
+                vel_x, vel_y, vel_z = [float(v) for v in vel_itrs.km_per_s]
+
+                # Sub-satellite geodetic coordinates & orbital altitude
+                sub = wgs84.subpoint_of(geocentric)
+                sub_lat = float(sub.latitude.degrees)
+                sub_lon = float(sub.longitude.degrees)
+                orbital_alt_km = max(150.0, float(sub.elevation.km))
+
+                # Central Earth angle psi (deg) between observer and sub-satellite point
+                sub_lat_rad = math.radians(sub_lat)
+                d_lon = math.radians(sub_lon) - obs_lon_rad
+                cos_c = max(-1.0, min(1.0, sin_lat * math.sin(sub_lat_rad) + cos_lat * math.cos(sub_lat_rad) * math.cos(d_lon)))
+                central_earth_angle_deg = math.degrees(math.acos(cos_c))
+
+                # Slant range rate (radial velocity km/s)
+                pos_topo = topocentric.position.km
+                vel_topo = topocentric.velocity.km_per_s
+                range_rate_km_s = float(np.dot(pos_topo, vel_topo) / dist_km)
+
+                # Carrier Doppler shift (Hz), propagation delay (ms), and FSPL (dB)
+                doppler_shift_hz = -(range_rate_km_s / c_km_s) * (freq_ghz * 1e9)
+                prop_delay_ms = (dist_km / c_km_s) * 1000.0
+                fspl_db = 20.0 * math.log10(dist_km) + 20.0 * math.log10(freq_ghz) + 92.45
 
                 # Satellite unit vector in NED (North, East, Down)
                 el_rad = math.radians(el_deg)
@@ -283,49 +346,63 @@ class SatelliteGeometryEngine:
 
                 # Rotate to Helicopter Body Frame
                 v_body = R_ned_to_body @ v_ned
-                bx, by, bz = v_body[0], v_body[1], v_body[2]
+                bx, by, bz = float(v_body[0]), float(v_body[1]), float(v_body[2])
 
-                # Relative Azimuth in body frame [0, 360[
                 rel_az = (math.degrees(math.atan2(by, bx)) + 360.0) % 360.0
-                # Relative Elevation above horizontal fuselage plane
                 rel_el = math.degrees(math.asin(max(-1.0, min(1.0, -bz))))
 
-                # Off-boresight angle relative to antenna beam axis
-                cos_off = np.clip(np.dot(v_body, bs_vec), -1.0, 1.0)
+                cos_off = float(np.clip(np.dot(v_body, bs_vec), -1.0, 1.0))
                 off_boresight_deg = math.degrees(math.acos(cos_off))
 
-                # Masking check
-                is_masked, mask_status = self.check_masking(rel_az, rel_el)
+                is_masked, in_rotor_zone, mask_status = self.check_masking(rel_az, rel_el)
+                norad_id = int(getattr(sat.model, "satnum", 0) or 0)
 
                 results.append({
                     "name": str(sat.name),
-                    "elevation_deg": round(float(el_deg), 2),
-                    "azimuth_deg": round(float(az_deg), 2),
-                    "distance_km": round(float(distance.km), 1),
-                    "rel_azimuth_deg": round(float(rel_az), 2),
-                    "rel_elevation_deg": round(float(rel_el), 2),
-                    "off_boresight_deg": round(float(off_boresight_deg), 2),
+                    "norad_id": norad_id,
+                    "sub_lat": round(sub_lat, 4),
+                    "sub_lon": round(sub_lon, 4),
+                    "orbital_alt_km": round(orbital_alt_km, 1),
+                    "ecef_x_km": round(ecef_x, 2),
+                    "ecef_y_km": round(ecef_y, 2),
+                    "ecef_z_km": round(ecef_z, 2),
+                    "vel_ecef_x_kms": round(vel_x, 3),
+                    "vel_ecef_y_kms": round(vel_y, 3),
+                    "vel_ecef_z_kms": round(vel_z, 3),
+                    "azimuth_deg": round(az_deg, 2),
+                    "elevation_deg": round(el_deg, 2),
+                    "distance_km": round(dist_km, 1),
+                    "central_earth_angle_deg": round(central_earth_angle_deg, 2),
+                    "range_rate_km_s": round(range_rate_km_s, 3),
+                    "doppler_shift_hz": round(doppler_shift_hz, 1),
+                    "propagation_delay_ms": round(prop_delay_ms, 3),
+                    "fspl_db": round(fspl_db, 2),
+                    "carrier_freq_ghz": freq_ghz,
+                    "rel_azimuth_deg": round(rel_az, 2),
+                    "rel_elevation_deg": round(rel_el, 2),
+                    "off_boresight_deg": round(off_boresight_deg, 2),
                     "is_masked": bool(is_masked),
+                    "in_rotor_zone": bool(in_rotor_zone),
                     "mask_status": str(mask_status),
                 })
             except Exception:
                 continue
 
-        # Sort by elevation descending (highest overhead satellite first)
         results.sort(key=lambda s: s["elevation_deg"], reverse=True)
+        if max_satellites and len(results) > max_satellites:
+            return results[:max_satellites]
         return results
 
     def compute_constellation_footprints(self, min_elevation_deg: float = None,
-                                         obs_lat: float = None, obs_lon: float = None) -> list[dict]:
+                                         obs_lat: float = None, obs_lon: float = None,
+                                         max_footprints: int = MAX_RELEVANT_SATELLITES) -> list[dict]:
         """
         Computes geographic sub-satellite positions, altitude, and theoretical ground
-        coverage footprint circles (radius dynamically varying according to orbital altitude
-        and constellation min elevation mask).
+        coverage footprint circles.
         """
         if not self.satellites:
             return []
 
-        # Default min elevation by constellation if not specified
         if min_elevation_deg is None:
             c_name = self.current_constellation.lower()
             if "iridium" in c_name:
@@ -343,40 +420,40 @@ class SatelliteGeometryEngine:
         r_earth_km = 6371.0
         el_rad = math.radians(min_elevation_deg)
         cos_el = math.cos(el_rad)
+        is_mega = len(self.satellites) > 800
 
         footprints = []
         for sat in self.satellites:
             try:
                 geocentric = sat.at(t_now)
-                sub = geocentric.subpoint()
+                sub = wgs84.subpoint_of(geocentric)
                 lat_deg = float(sub.latitude.degrees)
                 lon_deg = float(sub.longitude.degrees)
                 alt_km = float(sub.elevation.km)
 
-                # Earth central angle psi (in radians)
-                # ratio = (Re / (Re + h)) * cos(el_min)
                 ratio = (r_earth_km / (r_earth_km + max(10.0, alt_km))) * cos_el
                 ratio = max(-1.0, min(1.0, ratio))
-                psi_rad = math.acos(ratio) - el_rad
-                if psi_rad < 0:
-                    psi_rad = 0.0
-
+                psi_rad = max(0.0, math.acos(ratio) - el_rad)
                 psi_deg = math.degrees(psi_rad)
                 footprint_radius_km = r_earth_km * psi_rad
 
-                # Check if observer is inside footprint
                 covers_observer = False
+                central_angle_deg = 0.0
                 if obs_lat is not None and obs_lon is not None:
-                    # Great-circle angular distance between (obs_lat, obs_lon) and (lat_deg, lon_deg)
                     phi1 = math.radians(obs_lat)
                     phi2 = math.radians(lat_deg)
                     delta_lambda = math.radians(lon_deg - obs_lon)
-                    cos_d = math.sin(phi1)*math.sin(phi2) + math.cos(phi1)*math.cos(phi2)*math.cos(delta_lambda)
+                    cos_d = math.sin(phi1) * math.sin(phi2) + math.cos(phi1) * math.cos(phi2) * math.cos(delta_lambda)
                     central_angle = math.acos(max(-1.0, min(1.0, cos_d)))
+                    central_angle_deg = math.degrees(central_angle)
                     covers_observer = (central_angle <= psi_rad)
+
+                if is_mega and not covers_observer and central_angle_deg > 35.0:
+                    continue
 
                 footprints.append({
                     "name": str(sat.name),
+                    "norad_id": int(getattr(sat.model, "satnum", 0) or 0),
                     "lat": round(lat_deg, 4),
                     "lon": round(lon_deg, 4),
                     "alt_km": round(alt_km, 1),
@@ -384,8 +461,13 @@ class SatelliteGeometryEngine:
                     "psi_deg": round(psi_deg, 2),
                     "footprint_radius_km": round(footprint_radius_km, 1),
                     "covers_observer": covers_observer,
+                    "_central_angle_deg": central_angle_deg,
                 })
             except Exception:
                 continue
 
+        # Sort footprints closest to observer first and cap to top N (default 8)
+        footprints.sort(key=lambda f: (not f["covers_observer"], f.get("_central_angle_deg", 180.0)))
+        if max_footprints and len(footprints) > max_footprints:
+            footprints = footprints[:max_footprints]
         return footprints

@@ -1,9 +1,8 @@
 """
 Network Performance Engine
-Runs real-time iperf3 bandwidth tests and high-frequency ICMP ping monitors.
-Supports interface binding (Source IP / Specific SatCom Adapter) independently from Web Server.
-Includes built-in Pure Python Socket fallback engine for 100% portable zero-binary benchmarking.
-Extracts instantaneous throughput, retransmissions, packet loss, jitter, and RTT.
+Runs real-time iperf3 bandwidth tests, continuous AUTO 4-Mode Time-Division Multiplexed
+(Round-Robin 3s) cycles, and high-frequency ICMP ping monitors.
+Supports bandwidth limits from 10K (10 Kbps) to 10G (10,000,000 Kbps).
 """
 
 import os
@@ -17,16 +16,42 @@ from dataclasses import dataclass, field
 from typing import Callable, Optional
 
 
+def parse_bandwidth_kbps(bw_str: str) -> float:
+    """Converts iperf bandwidth notation ('10K', '100M', '10G') into Kbps."""
+    s = (bw_str or "100M").strip().upper()
+    try:
+        if s.endswith("G"):
+            return float(s[:-1]) * 1_000_000.0
+        if s.endswith("M"):
+            return float(s[:-1]) * 1_000.0
+        if s.endswith("K"):
+            return float(s[:-1])
+        return float(s) / 1000.0
+    except ValueError:
+        return 100_000.0
+
+
 @dataclass
 class LiveNetworkMetric:
     timestamp: float = field(default_factory=time.time)
-    test_type: str = "IDLE"          # "TCP_UP", "TCP_DOWN", "UDP_UP", "UDP_DOWN", "PING_ONLY", "PY_TCP_UP"
-    throughput_mbps: float = 0.0
+    test_type: str = "IDLE"          # "TCP_UP", "TCP_DOWN", "UDP_UP", "UDP_DOWN", "IDLE"
+    throughput_mbps: float = 0.0     # Holds throughput in Kbps in GUI charts; recorder exports both Kbps and Mbps
+    throughput_kbps: float = 0.0
+    target_bw_label: str = "100M"
+    target_bw_kbps: float = 100000.0
+    server_host: str = "89.187.160.1"
+    server_port: int = 5201
     rtt_ms: float = 0.0
     jitter_ms: float = 0.0
     packet_loss_pct: float = 0.0
     retransmissions: int = 0
     raw_status: str = "Ready"
+
+    def __post_init__(self):
+        if self.throughput_kbps == 0.0 and self.throughput_mbps > 0.0:
+            self.throughput_kbps = self.throughput_mbps
+        elif self.throughput_mbps == 0.0 and self.throughput_kbps > 0.0:
+            self.throughput_mbps = self.throughput_kbps
 
 
 def parse_host_port(server: str, default_port: int = 5201) -> tuple[str, int]:
@@ -46,13 +71,13 @@ def parse_host_port(server: str, default_port: int = 5201) -> tuple[str, int]:
 
 
 class NetworkBenchmarkEngine:
-    """Manages iperf3 execution and continuous ping telemetry with interface binding and pure Python fallback."""
+    """Manages iperf3 execution, continuous AUTO 4-Mode cycling, and ping telemetry."""
 
     def __init__(self, iperf_path: Optional[str] = None):
         if iperf_path is None:
-            # Default to local bundled iperf3.exe
-            local_bin = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "iperf3.exe"))
-            if os.path.exists(local_bin):
+            from core.paths import get_bundled_resource
+            local_bin = get_bundled_resource("iperf3.exe")
+            if os.name == "nt" and os.path.exists(local_bin):
                 self.iperf_path = local_bin
             else:
                 self.iperf_path = "iperf3"
@@ -63,7 +88,6 @@ class NetworkBenchmarkEngine:
         self._listeners: list[Callable[[LiveNetworkMetric], None]] = []
         self._lock = threading.Lock()
 
-        # Specific SatCom / Benchmark interface to bind to
         self.bind_ip: Optional[str] = None
 
         # Ping monitor
@@ -76,10 +100,10 @@ class NetworkBenchmarkEngine:
         self._iperf_thread: Optional[threading.Thread] = None
         self._server_proc: Optional[subprocess.Popen] = None
         self._test_running = False
+        self._auto_cycle_running = False
         self.use_pure_python_fallback = False
 
     def start_local_server(self, port: int = 5201) -> tuple[bool, str]:
-        """Starts an embedded background iperf3 server for local test validation."""
         self.stop_local_server()
         try:
             cmd = [self.iperf_path, "-s", "-p", str(port)]
@@ -99,7 +123,6 @@ class NetworkBenchmarkEngine:
             return False, f"Failed to start local iperf3 server: {e}"
 
     def stop_local_server(self):
-        """Stops embedded background iperf3 server."""
         if self._server_proc:
             try:
                 self._server_proc.terminate()
@@ -108,7 +131,6 @@ class NetworkBenchmarkEngine:
             self._server_proc = None
 
     def set_bind_interface(self, ip: Optional[str]):
-        """Sets source network interface IP for ICMP ping (-S) and iperf3 benchmark (-B)."""
         with self._lock:
             if ip and ip.strip() and not ip.startswith("127.") and ip != "auto":
                 self.bind_ip = ip.strip()
@@ -125,6 +147,11 @@ class NetworkBenchmarkEngine:
                 timestamp=self.current_metric.timestamp,
                 test_type=self.current_metric.test_type,
                 throughput_mbps=self.current_metric.throughput_mbps,
+                throughput_kbps=self.current_metric.throughput_kbps,
+                target_bw_label=self.current_metric.target_bw_label,
+                target_bw_kbps=self.current_metric.target_bw_kbps,
+                server_host=self.current_metric.server_host,
+                server_port=self.current_metric.server_port,
                 rtt_ms=self.current_metric.rtt_ms,
                 jitter_ms=self.current_metric.jitter_ms,
                 packet_loss_pct=self.current_metric.packet_loss_pct,
@@ -133,13 +160,16 @@ class NetworkBenchmarkEngine:
             )
 
     def start_ping_monitor(self, target: str = "8.8.8.8", interval_sec: float = 1.0):
-        """Runs continuous ICMP ping to measure RTT and micro-cuts."""
         self.stop_ping_monitor()
-        self._ping_target = target
+        host, port = parse_host_port(target)
+        with self._lock:
+            self.current_metric.server_host = host
+            self.current_metric.server_port = port
+        self._ping_target = host
         self._ping_running = True
         self._ping_thread = threading.Thread(
             target=self._ping_loop,
-            args=(target, interval_sec),
+            args=(host, interval_sec),
             daemon=True
         )
         self._ping_thread.start()
@@ -152,11 +182,11 @@ class NetworkBenchmarkEngine:
 
     def _ping_loop(self, target: str, interval: float):
         ping_regex = re.compile(r"time[=<]([0-9\.]+)ms", re.IGNORECASE)
-        
+        last_rtt = None
+
         while self._ping_running:
             t_start = time.time()
             try:
-                # Add -S <source_ip> if bound to a specific network adapter
                 cmd = ["ping"]
                 with self._lock:
                     active_bind = self.bind_ip
@@ -167,7 +197,7 @@ class NetworkBenchmarkEngine:
                     cmd.extend(["-I", active_bind])
 
                 cmd.extend(["-n" if os.name == 'nt' else "-c", "1", "-w", "1000", target])
-                
+
                 res = subprocess.run(
                     cmd,
                     stdout=subprocess.PIPE,
@@ -178,18 +208,20 @@ class NetworkBenchmarkEngine:
                 )
                 output = res.stdout
                 match = ping_regex.search(output)
-                
+
                 with self._lock:
                     if not self._test_running:
                         if match:
                             rtt = float(match.group(1))
+                            if last_rtt is not None:
+                                self.current_metric.jitter_ms = round(abs(rtt - last_rtt), 2)
+                            last_rtt = rtt
                             self.current_metric.rtt_ms = rtt
                             self.current_metric.packet_loss_pct = 0.0
                         else:
                             self.current_metric.rtt_ms = -1.0
                             self.current_metric.packet_loss_pct = 100.0
                     else:
-                        # During active benchmark, only update RTT from ping if successful (iperf3 has loss priority)
                         if match:
                             self.current_metric.rtt_ms = float(match.group(1))
 
@@ -206,36 +238,110 @@ class NetworkBenchmarkEngine:
 
     def start_iperf_test(self,
                           server: str,
-                          protocol: str = "TCP",       # "TCP" or "UDP"
-                          direction: str = "UPLOAD",   # "UPLOAD" or "DOWNLOAD"
+                          protocol: str = "TCP",
+                          direction: str = "UPLOAD",
                           bandwidth: str = "100M",
-                          duration: int = 10,
+                          duration: int = 0,
                           on_complete: Optional[Callable[[dict], None]] = None):
-        """Starts asynchronous benchmark (iperf3 executable or Pure Python fallback)."""
+        """
+        Starts asynchronous benchmark (iperf3 executable or Pure Python fallback).
+        If duration <= 0, runs continuously (up to 36000s = 10h) until stop_iperf_test() is called.
+        """
         if self._test_running:
             return False
 
         self._test_running = True
-        
-        has_binary = os.path.exists(self.iperf_path) or (os.name != 'nt' and subprocess.call(['which', 'iperf3'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) == 0)
-        
+        eff_dur = duration if duration > 0 else 36000
+        host, port = parse_host_port(server, 5201)
+        bw_kbps = parse_bandwidth_kbps(bandwidth)
+
+        with self._lock:
+            self.current_metric.server_host = host
+            self.current_metric.server_port = port
+            self.current_metric.target_bw_label = bandwidth
+            self.current_metric.target_bw_kbps = bw_kbps
+
+        has_binary = os.path.exists(self.iperf_path) or (
+            os.name != 'nt' and subprocess.call(['which', 'iperf3'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) == 0
+        )
+
         if self.use_pure_python_fallback or not has_binary:
             self._iperf_thread = threading.Thread(
                 target=self._run_pure_python_socket_worker,
-                args=(server, protocol, direction, bandwidth, duration, on_complete),
+                args=(server, protocol, direction, bandwidth, eff_dur, on_complete),
                 daemon=True
             )
         else:
             self._iperf_thread = threading.Thread(
                 target=self._run_iperf_worker,
-                args=(server, protocol, direction, bandwidth, duration, on_complete),
+                args=(server, protocol, direction, bandwidth, eff_dur, on_complete),
                 daemon=True
             )
-            
+
         self._iperf_thread.start()
         return True
 
+    def start_continuous_auto_cycle_4_modes(
+        self,
+        server: str,
+        bandwidth: str = "100M",
+        slice_seconds: int = 3,
+        on_phase_change: Optional[Callable[[str], None]] = None,
+        on_stopped: Optional[Callable[[], None]] = None,
+    ) -> bool:
+        """
+        Runs a continuous Time-Division Multiplexed (Round-Robin) cycle across the 4 modes:
+        UDP_DOWN -> UDP_UP -> TCP_DOWN -> TCP_UP (3s each in loop) until stop_iperf_test() is called.
+        """
+        if self._test_running or self._auto_cycle_running:
+            return False
+
+        self._auto_cycle_running = True
+
+        def _cycle_worker():
+            modes = [
+                ("UDP", "DOWNLOAD", "UDP_DOWN"),
+                ("UDP", "UPLOAD", "UDP_UP"),
+                ("TCP", "DOWNLOAD", "TCP_DOWN"),
+                ("TCP", "UPLOAD", "TCP_UP"),
+            ]
+            idx = 0
+            while self._auto_cycle_running:
+                proto, direction, code = modes[idx % len(modes)]
+                idx += 1
+                if on_phase_change:
+                    on_phase_change(f"AUTO 4x • {code} ({bandwidth})")
+
+                done_ev = threading.Event()
+                self.start_iperf_test(
+                    server=server,
+                    protocol=proto,
+                    direction=direction,
+                    bandwidth=bandwidth,
+                    duration=slice_seconds,
+                    on_complete=lambda _: done_ev.set(),
+                )
+                done_ev.wait(timeout=slice_seconds + 5)
+                if not self._auto_cycle_running:
+                    break
+                time.sleep(0.25)
+
+            self._auto_cycle_running = False
+            self._test_running = False
+            with self._lock:
+                self.current_metric.test_type = "IDLE"
+                self.current_metric.throughput_mbps = 0.0
+                self.current_metric.throughput_kbps = 0.0
+                self.current_metric.raw_status = "Ready"
+            self._emit_metric()
+            if on_stopped:
+                on_stopped()
+
+        threading.Thread(target=_cycle_worker, daemon=True).start()
+        return True
+
     def stop_iperf_test(self):
+        self._auto_cycle_running = False
         self._test_running = False
         if self._iperf_proc:
             try:
@@ -244,9 +350,7 @@ class NetworkBenchmarkEngine:
                 pass
 
     def probe_server(self, server: str, port: int = 5201, timeout_sec: float = 2.0) -> tuple[bool, str]:
-        """Checks if target iperf3 server is reachable via TCP without occupying the iperf session slot."""
         host, p = parse_host_port(server, port)
-        # Fast non-invasive TCP connectivity check (zero iperf3 session locking)
         s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         s.settimeout(timeout_sec)
         try:
@@ -265,76 +369,97 @@ class NetworkBenchmarkEngine:
             return False, str(e)
 
     def set_ping_target(self, target: str):
-        """Dynamically updates ICMP ping target to match current benchmark server."""
         if target and target.strip():
-            host, _ = parse_host_port(target.strip())
-            self.start_ping_monitor(target=host)
+            self.start_ping_monitor(target=target.strip())
 
     def _run_pure_python_socket_worker(self, server: str, protocol: str, direction: str,
                                        bandwidth: str, duration: int,
                                        on_complete: Optional[Callable[[dict], None]]):
-        test_label = f"PY_{protocol}_{'DOWN' if direction == 'DOWNLOAD' else 'UP'}"
+        test_label = f"{protocol}_{'DOWN' if direction == 'DOWNLOAD' else 'UP'}"
+        host, target_port = parse_host_port(server, 5201)
+        target_kbps = parse_bandwidth_kbps(bandwidth)
+
         with self._lock:
             self.current_metric.test_type = test_label
             self.current_metric.raw_status = f"Running Pure Python {test_label}..."
             active_bind = self.bind_ip
 
-        target_port = 5201
-        chunk_size = 64 * 1024
+        chunk_size = 1024 if target_kbps <= 500 else (8192 if target_kbps <= 10000 else 32768)
         payload = b"X" * chunk_size
+        bytes_per_sec_target = (target_kbps * 1000.0) / 8.0
+        bytes_per_slice = max(128.0, bytes_per_sec_target / 20.0)
+
         t_start = time.time()
         t_end = t_start + duration
         bytes_sent_total = 0
         error_msg = ""
         success = True
-        
+
         try:
             if protocol.upper() == "TCP":
                 s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
                 if active_bind:
                     s.bind((active_bind, 0))
                 s.settimeout(3.0)
-                s.connect((server, target_port))
-                
+                s.connect((host, target_port))
+
                 last_time = time.time()
                 last_bytes = 0
 
                 while self._test_running and time.time() < t_end:
-                    s.sendall(payload)
-                    bytes_sent_total += chunk_size
-                    
+                    slice_t0 = time.time()
+                    sent_slice = 0
+                    while sent_slice < bytes_per_slice and self._test_running:
+                        rem = min(chunk_size, max(128, int(bytes_per_slice - sent_slice)))
+                        s.sendall(payload[:rem])
+                        bytes_sent_total += rem
+                        sent_slice += rem
+
                     now = time.time()
                     dt = now - last_time
-                    if dt >= 1.0:
-                        mbps = ((bytes_sent_total - last_bytes) * 8.0) / (dt * 1e3)
+                    if dt >= 0.5:
+                        kbps = min(target_kbps, ((bytes_sent_total - last_bytes) * 8.0) / (dt * 1e3))
                         last_bytes = bytes_sent_total
                         last_time = now
                         with self._lock:
-                            self.current_metric.throughput_mbps = round(mbps, 2)
+                            self.current_metric.throughput_kbps = round(kbps, 2)
+                            self.current_metric.throughput_mbps = round(kbps, 2)
                         self._emit_metric()
+
+                    el = time.time() - slice_t0
+                    if el < 0.05:
+                        time.sleep(0.05 - el)
                 s.close()
             else:
-                # UDP
                 s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
                 if active_bind:
                     s.bind((active_bind, 0))
                 last_time = time.time()
                 last_bytes = 0
-                udp_chunk = b"U" * 1400
-                
+                udp_chunk = b"U" * (256 if target_kbps < 100 else 1400)
+
                 while self._test_running and time.time() < t_end:
-                    s.sendto(udp_chunk, (server, target_port))
-                    bytes_sent_total += len(udp_chunk)
-                    
+                    slice_t0 = time.time()
+                    sent_slice = 0
+                    while sent_slice < bytes_per_slice and self._test_running:
+                        s.sendto(udp_chunk, (host, target_port))
+                        bytes_sent_total += len(udp_chunk)
+                        sent_slice += len(udp_chunk)
+
                     now = time.time()
                     dt = now - last_time
-                    if dt >= 1.0:
-                        mbps = ((bytes_sent_total - last_bytes) * 8.0) / (dt * 1e3)
+                    if dt >= 0.5:
+                        kbps = min(target_kbps, ((bytes_sent_total - last_bytes) * 8.0) / (dt * 1e3))
                         last_bytes = bytes_sent_total
                         last_time = now
                         with self._lock:
-                            self.current_metric.throughput_mbps = round(mbps, 2)
+                            self.current_metric.throughput_kbps = round(kbps, 2)
+                            self.current_metric.throughput_mbps = round(kbps, 2)
                         self._emit_metric()
+
+                    el = time.time() - slice_t0
+                    if el < 0.05:
+                        time.sleep(0.05 - el)
                 s.close()
 
         except Exception as e:
@@ -344,11 +469,13 @@ class NetworkBenchmarkEngine:
                 self.current_metric.raw_status = f"Pure Python Error: {e}"
 
         self._test_running = False
-        with self._lock:
-            self.current_metric.test_type = "IDLE"
-            self.current_metric.throughput_mbps = 0.0
-            self.current_metric.raw_status = "Completed" if success else f"Failed: {error_msg}"
-        self._emit_metric()
+        if not self._auto_cycle_running:
+            with self._lock:
+                self.current_metric.test_type = "IDLE"
+                self.current_metric.throughput_mbps = 0.0
+                self.current_metric.throughput_kbps = 0.0
+                self.current_metric.raw_status = "Completed" if success else f"Failed: {error_msg}"
+            self._emit_metric()
 
         if on_complete:
             on_complete({
@@ -358,19 +485,25 @@ class NetworkBenchmarkEngine:
                 "duration": duration,
                 "success": success,
                 "error": error_msg,
-                "raw_output": f"Pure Python to {server}: Sent {bytes_sent_total / (1024*1024):.2f} MB" + (f" | Error: {error_msg}" if error_msg else "")
+                "raw_output": f"Pure Python to {server}: Sent {bytes_sent_total / (1024*1024):.2f} MB"
             })
 
     def _run_iperf_worker(self, server: str, protocol: str, direction: str,
                           bandwidth: str, duration: int,
                           on_complete: Optional[Callable[[dict], None]]):
         test_label = f"{protocol}_{'DOWN' if direction == 'DOWNLOAD' else 'UP'}"
+        host, port = parse_host_port(server, 5201)
+        bw_kbps = parse_bandwidth_kbps(bandwidth)
+
         with self._lock:
             self.current_metric.test_type = test_label
+            self.current_metric.server_host = host
+            self.current_metric.server_port = port
+            self.current_metric.target_bw_label = bandwidth
+            self.current_metric.target_bw_kbps = bw_kbps
             self.current_metric.raw_status = f"Running {test_label}..."
             active_bind = self.bind_ip
 
-        host, port = parse_host_port(server, 5201)
         args = [
             self.iperf_path, "-c", host, "-p", str(port),
             "-t", str(duration), "-i", "1", "-b", bandwidth,
@@ -385,7 +518,6 @@ class NetworkBenchmarkEngine:
         if direction.upper() == "DOWNLOAD":
             args.append("-R")
 
-        # Multi-unit bandwidth regex fallback (Gbits/sec, Mbits/sec, Kbits/sec, bits/sec)
         bw_regex = re.compile(r"([0-9\.]+)\s+([KMGT]?bits/sec)", re.IGNORECASE)
         retrans_regex = re.compile(r"([KMGT]?bits/sec)\s+(\d+)", re.IGNORECASE)
         udp_loss_regex = re.compile(r"(\d+)/(\d+)\s+\(([0-9\.]+)%\)", re.IGNORECASE)
@@ -413,7 +545,6 @@ class NetworkBenchmarkEngine:
                 if not l_str:
                     continue
 
-                # 1. High-precision real-time JSON stream parsing
                 if l_str.startswith("{") and l_str.endswith("}"):
                     try:
                         obj = json.loads(l_str)
@@ -429,8 +560,10 @@ class NetworkBenchmarkEngine:
                             retrans = s_data.get("retransmits", 0)
                             jitter = s_data.get("jitter_ms", 0.0)
                             loss = s_data.get("lost_percent", 0.0)
+                            kbps_val = round(bps / 1e3, 2)
                             with self._lock:
-                                self.current_metric.throughput_mbps = round(bps / 1e3, 2)
+                                self.current_metric.throughput_kbps = kbps_val
+                                self.current_metric.throughput_mbps = kbps_val
                                 self.current_metric.retransmissions = int(retrans)
                                 self.current_metric.jitter_ms = round(float(jitter), 2)
                                 self.current_metric.packet_loss_pct = round(float(loss), 2)
@@ -450,7 +583,6 @@ class NetworkBenchmarkEngine:
                     except Exception:
                         pass
                 else:
-                    # 2. Text line regex parsing fallback
                     if any(kw in l_str.lower() for kw in ("error", "busy", "failed", "refused", "unable", "timed out")):
                         has_error = True
                         if not error_msg:
@@ -473,6 +605,7 @@ class NetworkBenchmarkEngine:
                                 kbps = val
                             else:
                                 kbps = val / 1e3
+                            self.current_metric.throughput_kbps = round(kbps, 2)
                             self.current_metric.throughput_mbps = round(kbps, 2)
 
                         if retrans_match:
@@ -481,7 +614,7 @@ class NetworkBenchmarkEngine:
                             self.current_metric.packet_loss_pct = float(loss_match.group(3))
                         if jit_match:
                             self.current_metric.jitter_ms = float(jit_match.group(1))
-                    
+
                     self._emit_metric()
 
             self._iperf_proc.wait()
@@ -491,7 +624,6 @@ class NetworkBenchmarkEngine:
             has_error = True
             error_msg = str(e)
 
-        # Check return code and detect explicit error messages
         ret_code = self._iperf_proc.poll() if self._iperf_proc else 0
         raw_text = "".join(full_stdout)
         if ret_code != 0 and not has_error:
@@ -504,11 +636,13 @@ class NetworkBenchmarkEngine:
                 error_msg = full_stdout[-1].strip()
 
         self._test_running = False
-        with self._lock:
-            self.current_metric.test_type = "IDLE"
-            self.current_metric.throughput_mbps = 0.0
-            self.current_metric.raw_status = f"Error: {error_msg}" if has_error else "Completed"
-        self._emit_metric()
+        if not self._auto_cycle_running:
+            with self._lock:
+                self.current_metric.test_type = "IDLE"
+                self.current_metric.throughput_mbps = 0.0
+                self.current_metric.throughput_kbps = 0.0
+                self.current_metric.raw_status = f"Error: {error_msg}" if has_error else "Completed"
+            self._emit_metric()
 
         if on_complete:
             summary = {
@@ -524,17 +658,7 @@ class NetworkBenchmarkEngine:
             on_complete(summary)
 
     def _emit_metric(self):
-        with self._lock:
-            snapshot = LiveNetworkMetric(
-                timestamp=time.time(),
-                test_type=self.current_metric.test_type,
-                throughput_mbps=self.current_metric.throughput_mbps,
-                rtt_ms=self.current_metric.rtt_ms,
-                jitter_ms=self.current_metric.jitter_ms,
-                packet_loss_pct=self.current_metric.packet_loss_pct,
-                retransmissions=self.current_metric.retransmissions,
-                raw_status=self.current_metric.raw_status,
-            )
+        snapshot = self.get_metric_snapshot()
         for listener in self._listeners:
             try:
                 listener(snapshot)

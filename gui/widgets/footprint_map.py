@@ -1,9 +1,12 @@
 """
-2D Cartographic Satellite Footprint & Ground Coverage Map Widget
-Displays real-time sub-satellite positions and theoretical ground coverage footprints
-(circles/polygons dynamically sized by orbital altitude and elevation masks)
-with OpenStreetMap (OSM) standard raster tiles up to zoom 19, offline fallback,
-and automatic pause of tile downloads during active network performance tests.
+Fused 2D Cartographic Map & 360° Compass Skyview Dome (HSI Overlay) Widget
+Combines:
+- Bright, high-visibility OpenStreetMap (OSM) raster tiles (up to zoom 19) + offline vector continents
+- Geodesic satellite ground coverage footprints & sub-satellite points
+- Live GPS breadcrumb flight trail
+- Transparent, high-contrast 360° Compass Rose & Skyview Satellite Dome centered on the helicopter
+  (with dark-haloed labels, 30° & 60° Main Rotor sweep rings, Tail Boom masking cone,
+  visible satellites in Azimuth/Elevation, and link beam to the primary serving satellite).
 """
 
 import math
@@ -12,7 +15,7 @@ from PySide6.QtWidgets import (
 )
 from PySide6.QtCore import Qt, QPointF, QRectF, Signal, Slot, QTimer
 from PySide6.QtGui import (
-    QPainter, QColor, QPen, QBrush, QFont, QPainterPath, QPolygonF, QPixmap
+    QPainter, QColor, QPen, QBrush, QFont, QPainterPath, QPolygonF
 )
 
 from assets.world_map_data import CONTINENTS_POLYGONS
@@ -21,10 +24,6 @@ from core.i18n import t, register_language_listener
 
 
 def get_geodesic_circle_points(lat0_deg: float, lon0_deg: float, psi_deg: float, num_points: int = 32) -> list[tuple[float, float]]:
-    """
-    Computes a geodesic circle of angular radius psi_deg around (lat0_deg, lon0_deg)
-    on the Earth's sphere using spherical trigonometry. Returns list of (lon, lat) points.
-    """
     lat0 = math.radians(lat0_deg)
     lon0 = math.radians(lon0_deg)
     psi = math.radians(psi_deg)
@@ -63,27 +62,36 @@ class FootprintMapCanvas(QWidget):
         self.tile_manager = tile_manager
         self.tile_manager.tile_ready.connect(self._on_tile_ready)
 
-        # Telemetry & Footprints state
-        self.obs_lat: float = 34.6328
-        self.obs_lon: float = 135.2289
-        self.obs_alt_m: float = 10.0
+        # Telemetry, Satellites & Footprints state
+        self.obs_lat: float = 43.4367
+        self.obs_lon: float = 5.2150
+        self.obs_alt_m: float = 30.0
         self.heading_deg: float = 0.0
+        self.pitch_deg: float = 0.0
+        self.roll_deg: float = 0.0
+        self.ground_speed_kmh: float = 0.0
+        self.gps_track_deg: float = 0.0
+        self.crab_angle_deg: float = 0.0
+
+        self.visible_satellites: list[dict] = []
         self.footprints: list[dict] = []
-        self.constellation_name: str = "Iridium NEXT"
-        self.show_footprints: bool = True
+        self.gps_trail: list[tuple[float, float]] = []
+        self.constellation_name: str = "Starlink"
+
+        self.show_footprints: bool = False  # Clean map by default; toggleable via Footprints button
+        self.show_sky_dome: bool = True
+        self.follow_aircraft: bool = True
         self.is_dark_theme: bool = True
-        self.night_filter: bool = True
+        self.night_filter: bool = False  # Bright map by default so map is clearly visible under compass
 
         # Web Mercator state (OSM standard tiles, up to zoom 19)
-        self.center_lon: float = 135.2289
-        self.center_lat: float = 34.6328
-        self.zoom: int = 5
+        self.center_lon: float = 5.2150
+        self.center_lat: float = 43.4367
+        self.zoom: int = 10
 
-        # Pan interaction
         self._dragging: bool = False
         self._last_mouse_pos: QPointF = None
 
-        # Prefetch lookahead timer (debounced 250ms)
         self._prefetch_timer = QTimer(self)
         self._prefetch_timer.setSingleShot(True)
         self._prefetch_timer.timeout.connect(self._run_prefetch)
@@ -98,38 +106,26 @@ class FootprintMapCanvas(QWidget):
         self.schedule_prefetch()
 
     def schedule_prefetch(self):
-        """Debounces prefetch requests by 250ms after viewport movement or zoom."""
         self._prefetch_timer.start(250)
 
     def _run_prefetch(self):
-        """
-        Calculates and enqueues lookahead tiles ahead of time:
-        1. ~1 screen buffer around current viewport at the same zoom level.
-        2. Same geographic coverage at zoom + 1.
-        3. Same geographic coverage at zoom - 1.
-        """
         w = self.width()
         h = self.height()
         if w <= 10 or h <= 10:
             return
 
         c_px, c_py = self.latlon_to_world_px(self.center_lat, self.center_lon, self.zoom)
-
-        # Visible bounds in world coordinates
         v_min_x = c_px - w / 2.0
         v_max_x = c_px + w / 2.0
         v_min_y = c_py - h / 2.0
         v_max_y = c_py + h / 2.0
-
         n_tiles = 2 ** self.zoom
 
-        # 1. Visible tiles set (already requested by get_tile)
         vis_tiles = set()
         for tx in range(int(math.floor(v_min_x / 256.0)), int(math.floor(v_max_x / 256.0)) + 1):
             for ty in range(max(0, int(math.floor(v_min_y / 256.0))), min(n_tiles - 1, int(math.floor(v_max_y / 256.0))) + 1):
                 vis_tiles.add((self.zoom, tx % n_tiles, ty))
 
-        # 2. Buffer: ~1 screen around at same zoom level (3x3 screen area minus visible)
         ext_min_x = c_px - 1.5 * w
         ext_max_x = c_px + 1.5 * w
         ext_min_y = c_py - 1.5 * h
@@ -138,58 +134,16 @@ class FootprintMapCanvas(QWidget):
         same_z_list = []
         for tx in range(int(math.floor(ext_min_x / 256.0)), int(math.floor(ext_max_x / 256.0)) + 1):
             for ty in range(max(0, int(math.floor(ext_min_y / 256.0))), min(n_tiles - 1, int(math.floor(ext_max_y / 256.0))) + 1):
-                t = (self.zoom, tx % n_tiles, ty)
-                if t not in vis_tiles:
+                tile_key = (self.zoom, tx % n_tiles, ty)
+                if tile_key not in vis_tiles:
                     tile_cx = tx * 256.0 + 128.0
                     tile_cy = ty * 256.0 + 128.0
                     dist_sq = (tile_cx - c_px) ** 2 + (tile_cy - c_py) ** 2
-                    same_z_list.append((dist_sq, t))
+                    same_z_list.append((dist_sq, tile_key))
 
-        # Sort buffer tiles nearest to screen center first
         same_z_list.sort(key=lambda item: item[0])
         same_z_tiles = [item[1] for item in same_z_list]
-
-        # Geographic coordinates of visible screen
-        top_lat, left_lon = self.world_px_to_latlon(v_min_x, v_min_y, self.zoom)
-        bot_lat, right_lon = self.world_px_to_latlon(v_max_x, v_max_y, self.zoom)
-
-        # 3. Same geographic area at zoom - 1
-        z_minus_tiles = []
-        if self.zoom > 1:
-            zm = self.zoom - 1
-            n_zm = 2 ** zm
-            px1, py1 = self.latlon_to_world_px(top_lat, left_lon, zm)
-            px2, py2 = self.latlon_to_world_px(bot_lat, right_lon, zm)
-            c_px_m, c_py_m = self.latlon_to_world_px(self.center_lat, self.center_lon, zm)
-            zm_list = []
-            for tx in range(int(math.floor(min(px1, px2) / 256.0)), int(math.floor(max(px1, px2) / 256.0)) + 1):
-                for ty in range(max(0, int(math.floor(min(py1, py2) / 256.0))), min(n_zm - 1, int(math.floor(max(py1, py2) / 256.0))) + 1):
-                    tile_cx = tx * 256.0 + 128.0
-                    tile_cy = ty * 256.0 + 128.0
-                    dist_sq = (tile_cx - c_px_m) ** 2 + (tile_cy - c_py_m) ** 2
-                    zm_list.append((dist_sq, (zm, tx % n_zm, ty)))
-            zm_list.sort(key=lambda item: item[0])
-            z_minus_tiles = [item[1] for item in zm_list]
-
-        # 4. Same geographic area at zoom + 1
-        z_plus_tiles = []
-        if self.zoom < 19:
-            zp = self.zoom + 1
-            n_zp = 2 ** zp
-            px1, py1 = self.latlon_to_world_px(top_lat, left_lon, zp)
-            px2, py2 = self.latlon_to_world_px(bot_lat, right_lon, zp)
-            c_px_p, c_py_p = self.latlon_to_world_px(self.center_lat, self.center_lon, zp)
-            zp_list = []
-            for tx in range(int(math.floor(min(px1, px2) / 256.0)), int(math.floor(max(px1, px2) / 256.0)) + 1):
-                for ty in range(max(0, int(math.floor(min(py1, py2) / 256.0))), min(n_zp - 1, int(math.floor(max(py1, py2) / 256.0))) + 1):
-                    tile_cx = tx * 256.0 + 128.0
-                    tile_cy = ty * 256.0 + 128.0
-                    dist_sq = (tile_cx - c_px_p) ** 2 + (tile_cy - c_py_p) ** 2
-                    zp_list.append((dist_sq, (zp, tx % n_zp, ty)))
-            zp_list.sort(key=lambda item: item[0])
-            z_plus_tiles = [item[1] for item in zp_list]
-
-        self.tile_manager.prefetch_tiles("osm", same_z_tiles, z_minus_tiles, z_plus_tiles)
+        self.tile_manager.prefetch_tiles("osm", same_z_tiles, [], [])
 
     @Slot(str, int, int, int)
     def _on_tile_ready(self, style: str, z: int, x: int, y: int):
@@ -205,15 +159,53 @@ class FootprintMapCanvas(QWidget):
         self.update()
         return self.night_filter
 
-    def update_data(self, footprints: list[dict], obs_lat: float, obs_lon: float, obs_alt_m: float,
-                    heading_deg: float, constellation_name: str = ""):
+    def toggle_sky_dome(self) -> bool:
+        self.show_sky_dome = not self.show_sky_dome
+        self.update()
+        return self.show_sky_dome
+
+    def update_data(self,
+                    footprints: list[dict],
+                    obs_lat: float,
+                    obs_lon: float,
+                    obs_alt_m: float,
+                    heading_deg: float,
+                    constellation_name: str = "",
+                    visible_satellites: list[dict] = None,
+                    pitch_deg: float = 0.0,
+                    roll_deg: float = 0.0,
+                    ground_speed_kmh: float = 0.0,
+                    gps_track_deg: float = 0.0,
+                    crab_angle_deg: float = 0.0):
         self.footprints = footprints
         self.obs_lat = obs_lat
         self.obs_lon = obs_lon
         self.obs_alt_m = obs_alt_m
         self.heading_deg = heading_deg
+        self.pitch_deg = pitch_deg
+        self.roll_deg = roll_deg
+        self.ground_speed_kmh = ground_speed_kmh
+        self.gps_track_deg = gps_track_deg
+        self.crab_angle_deg = crab_angle_deg
+
+        if visible_satellites is not None:
+            self.visible_satellites = visible_satellites
         if constellation_name:
             self.constellation_name = constellation_name
+
+        if self.follow_aircraft:
+            self.center_lat = obs_lat
+            self.center_lon = obs_lon
+
+        if not self.gps_trail:
+            self.gps_trail.append((obs_lat, obs_lon))
+        else:
+            last_lat, last_lon = self.gps_trail[-1]
+            if abs(obs_lat - last_lat) > 0.0003 or abs(obs_lon - last_lon) > 0.0003:
+                self.gps_trail.append((obs_lat, obs_lon))
+                if len(self.gps_trail) > 300:
+                    self.gps_trail.pop(0)
+
         if not self._initialized_prefetch:
             self._initialized_prefetch = True
             self.schedule_prefetch()
@@ -234,17 +226,20 @@ class FootprintMapCanvas(QWidget):
             self.update()
 
     def center_on_aircraft(self):
+        self.follow_aircraft = True
         self.center_lon = self.obs_lon
         self.center_lat = self.obs_lat
-        self.zoom = 12  # street / base view around helicopter
+        if self.zoom < 8:
+            self.zoom = 10
         self.zoom_changed.emit(self.zoom)
         self.schedule_prefetch()
         self.update()
 
     def reset_world_view(self):
+        self.follow_aircraft = False
         self.center_lon = 0.0
         self.center_lat = 20.0
-        self.zoom = 1
+        self.zoom = 2
         self.zoom_changed.emit(self.zoom)
         self.schedule_prefetch()
         self.update()
@@ -254,7 +249,6 @@ class FootprintMapCanvas(QWidget):
         self.update()
         return self.show_footprints
 
-    # Web Mercator projection helpers
     def latlon_to_world_px(self, lat: float, lon: float, z: int) -> tuple[float, float]:
         w = 256.0 * (2.0 ** z)
         dlon = (lon - self.center_lon + 180.0) % 360.0 - 180.0
@@ -283,10 +277,10 @@ class FootprintMapCanvas(QWidget):
         sy = cy_screen + (w_py - c_py)
         return sx, sy
 
-    # Mouse Events for Panning & Zooming
     def mousePressEvent(self, event):
         if event.button() == Qt.LeftButton:
             self._dragging = True
+            self.follow_aircraft = False
             self._last_mouse_pos = event.position()
 
     def mouseMoveEvent(self, event):
@@ -294,7 +288,6 @@ class FootprintMapCanvas(QWidget):
             delta = event.position() - self._last_mouse_pos
             self._last_mouse_pos = event.position()
 
-            w = 256.0 * (2.0 ** self.zoom)
             c_px, c_py = self.latlon_to_world_px(self.center_lat, self.center_lon, self.zoom)
             new_px = c_px - delta.x()
             new_py = c_py - delta.y()
@@ -314,35 +307,13 @@ class FootprintMapCanvas(QWidget):
         delta = event.angleDelta().y()
         if delta == 0:
             return
-
-        pos = event.position()
-        cx_screen = self.width() / 2.0
-        cy_screen = self.height() / 2.0
-
-        # Point under cursor in geographic coordinates
-        c_px, c_py = self.latlon_to_world_px(self.center_lat, self.center_lon, self.zoom)
-        cursor_world_x = c_px + (pos.x() - cx_screen)
-        cursor_world_y = c_py + (pos.y() - cy_screen)
-        cur_lat, cur_lon = self.world_px_to_latlon(cursor_world_x, cursor_world_y, self.zoom)
-
-        old_zoom = self.zoom
         if delta > 0 and self.zoom < 19:
             self.zoom += 1
         elif delta < 0 and self.zoom > 1:
             self.zoom -= 1
-
-        if self.zoom != old_zoom:
-            # Re-center so cursor point stays at the same screen position
-            n_cur_px, n_cur_py = self.latlon_to_world_px(cur_lat, cur_lon, self.zoom)
-            n_c_px = n_cur_px - (pos.x() - cx_screen)
-            n_c_py = n_cur_py - (pos.y() - cy_screen)
-            new_c_lat, new_c_lon = self.world_px_to_latlon(n_c_px, n_c_py, self.zoom)
-
-            self.center_lat = max(-82.0, min(82.0, new_c_lat))
-            self.center_lon = (new_c_lon + 180.0) % 360.0 - 180.0
-            self.zoom_changed.emit(self.zoom)
-            self.schedule_prefetch()
-            self.update()
+        self.zoom_changed.emit(self.zoom)
+        self.schedule_prefetch()
+        self.update()
 
     def paintEvent(self, event):
         painter = QPainter(self)
@@ -351,36 +322,22 @@ class FootprintMapCanvas(QWidget):
         w = self.width()
         h = self.height()
 
-        # Theme Colors for base canvas & fallback
-        if self.is_dark_theme:
-            ocean_color = QColor(10, 15, 29)
-            land_color = QColor(30, 41, 59)
-            coast_color = QColor(71, 85, 105)
-            grid_color = QColor(51, 65, 85, 50)
-            text_color = QColor(148, 163, 184)
-            equator_color = QColor(56, 189, 248, 60)
-        else:
-            ocean_color = QColor(224, 242, 254)
-            land_color = QColor(241, 245, 249)
-            coast_color = QColor(148, 163, 184)
-            grid_color = QColor(203, 213, 225, 90)
-            text_color = QColor(71, 85, 105)
-            equator_color = QColor(2, 132, 199, 70)
+        ocean_color = QColor(15, 23, 42) if self.is_dark_theme else QColor(224, 242, 254)
+        land_color = QColor(30, 41, 59) if self.is_dark_theme else QColor(241, 245, 249)
+        coast_color = QColor(71, 85, 105) if self.is_dark_theme else QColor(148, 163, 184)
 
-        # 1. Fill Base Ocean
+        # 1. Fill Base Ocean & Offline Vector Continents
         painter.fillRect(self.rect(), ocean_color)
-
-        # 2. Draw Offline Vector Continents (Always acts as seamless base layer)
         painter.setBrush(QBrush(land_color))
         painter.setPen(QPen(coast_color, 1))
-        for cont_name, poly_pts in CONTINENTS_POLYGONS.items():
+        for _, poly_pts in CONTINENTS_POLYGONS.items():
             screen_poly = QPolygonF()
             for lon, lat in poly_pts:
                 sx, sy = self.geo_to_screen(lon, lat)
                 screen_poly.append(QPointF(sx, sy))
             painter.drawPolygon(screen_poly)
 
-        # 3. Draw OpenStreetMap Standard Tiles (Pure OSM, No API Key, Free)
+        # 2. Draw Bright OpenStreetMap Standard Tiles
         c_px, c_py = self.latlon_to_world_px(self.center_lat, self.center_lon, self.zoom)
         cx_screen = w / 2.0
         cy_screen = h / 2.0
@@ -405,179 +362,299 @@ class FootprintMapCanvas(QWidget):
                 pixmap = self.tile_manager.get_tile("osm", self.zoom, wrapped_tx, ty)
                 if pixmap:
                     painter.drawPixmap(int(screen_tx), int(screen_ty), pixmap)
-                    if self.is_dark_theme and self.night_filter:
-                        # Subtle night mode dimming overlay to keep OSM streets gentle on eyes in dark theme
-                        painter.fillRect(int(screen_tx), int(screen_ty), 256, 256, QColor(15, 23, 42, 90))
+                    if self.night_filter:
+                        # Subtle 18% tint only when night filter is explicitly toggled
+                        painter.fillRect(int(screen_tx), int(screen_ty), 256, 256, QColor(15, 23, 42, 45))
 
-        # 4. Lat/Lon Graticule (Lines of Latitude / Longitude)
-        painter.setPen(QPen(grid_color, 1, Qt.DashLine))
-        for lat in range(-60, 90, 30):
-            _, y = self.geo_to_screen(0, lat)
-            if 0 <= y <= h:
-                if lat == 0:
-                    painter.setPen(QPen(equator_color, 1.2, Qt.SolidLine))
-                else:
-                    painter.setPen(QPen(grid_color, 1, Qt.DashLine))
-                painter.drawLine(0, int(y), w, int(y))
+        ac_x, ac_y = self.geo_to_screen(self.obs_lon, self.obs_lat)
 
-        for lon in range(-180, 180, 30):
-            x, _ = self.geo_to_screen(lon, 0)
-            if 0 <= x <= w:
-                painter.setPen(QPen(grid_color, 1, Qt.DashLine))
-                painter.drawLine(int(x), 0, int(x), h)
-
-        # 5. Draw Satellite Footprints (Coverage Disks)
+        # 3. Draw Satellite Footprints (only draw geodesic circle for #1 primary satellite to avoid map clutter)
         covering_sats = []
-        if self.show_footprints:
+        if self.show_footprints and self.footprints:
+            primary_fp_name = self.footprints[0]["name"]
             for sat in self.footprints:
                 lat = sat["lat"]
                 lon = sat["lon"]
                 psi_deg = sat["psi_deg"]
                 covers = sat.get("covers_observer", False)
+                is_primary_fp = (sat["name"] == primary_fp_name)
                 if covers:
                     covering_sats.append(sat)
 
-                # Generate circle polygon points on sphere
-                circle_pts = get_geodesic_circle_points(lat, lon, psi_deg, num_points=32)
+                if is_primary_fp:
+                    circle_pts = get_geodesic_circle_points(lat, lon, psi_deg, num_points=32)
+                    segments = [[]]
+                    prev_lon = None
+                    for c_lon, c_lat in circle_pts:
+                        if prev_lon is not None and abs(c_lon - prev_lon) > 180.0:
+                            segments.append([])
+                        sx, sy = self.geo_to_screen(c_lon, c_lat)
+                        segments[-1].append(QPointF(sx, sy))
+                        prev_lon = c_lon
 
-                segments = [[]]
-                prev_lon = None
-                for c_lon, c_lat in circle_pts:
-                    if prev_lon is not None and abs(c_lon - prev_lon) > 180.0:
-                        segments.append([])
-                    sx, sy = self.geo_to_screen(c_lon, c_lat)
-                    segments[-1].append(QPointF(sx, sy))
-                    prev_lon = c_lon
+                    painter.setBrush(QBrush(QColor(5, 150, 105, 22)))
+                    painter.setPen(QPen(QColor(5, 150, 105, 160), 1.4))
 
-                if covers:
-                    brush_c = QColor(16, 185, 129, 50)  # Emerald green translucent
-                    pen_c = QColor(16, 185, 129, 190)
-                    pen_w = 2.0
+                    for seg in segments:
+                        if len(seg) >= 3:
+                            painter.drawPolygon(QPolygonF(seg))
+
+                sx, sy = self.geo_to_screen(lon, lat)
+                if -20 <= sx <= w + 20 and -20 <= sy <= h + 20:
+                    painter.setBrush(QBrush(QColor(5, 150, 105) if is_primary_fp else QColor(2, 132, 199)))
+                    painter.setPen(QPen(Qt.white, 1.0))
+                    painter.drawEllipse(QPointF(sx, sy), 4.5 if is_primary_fp else 3.0, 4.5 if is_primary_fp else 3.0)
+
+        # 4. Draw GPS Breadcrumb Trail
+        if len(self.gps_trail) > 1:
+            trail_path = QPainterPath()
+            for idx, (t_lat, t_lon) in enumerate(self.gps_trail):
+                tx, ty = self.geo_to_screen(t_lon, t_lat)
+                if idx == 0:
+                    trail_path.moveTo(tx, ty)
                 else:
-                    brush_c = QColor(56, 189, 248, 25)  # Sky blue translucent
-                    pen_c = QColor(56, 189, 248, 80)
-                    pen_w = 1.0
+                    trail_path.lineTo(tx, ty)
+            painter.setBrush(Qt.NoBrush)
+            painter.setPen(QPen(QColor(234, 88, 12), 2.5))
+            painter.drawPath(trail_path)
 
-                painter.setBrush(QBrush(brush_c))
-                painter.setPen(QPen(pen_c, pen_w))
+        # 5. Fused 360° Compass Rose & Skyview Satellite Dome Centered on Helicopter
+        #    Transparent interior so map streets remain 100% visible underneath!
+        if self.show_sky_dome:
+            dome_r = max(90.0, min(195.0, min(w, h) * 0.37))
+            self._draw_fused_compass_and_skydome(painter, ac_x, ac_y, dome_r)
 
-                for seg in segments:
-                    if len(seg) >= 3:
-                        poly = QPolygonF(seg)
-                        painter.drawPolygon(poly)
+        # 6. Draw Helicopter Icon at Center oriented by real Heading
+        self._draw_helicopter_symbol(painter, ac_x, ac_y)
 
-        # 6. Draw Satellite Subpoints (Icons & Labels)
-        font_sat = QFont("Segoe UI", 7, QFont.Bold)
-        painter.setFont(font_sat)
+        # 7. Top-Left Attitude & Primary Satellite HUD Overlay
+        self._draw_top_hud_overlay(painter, w)
 
-        for sat in self.footprints:
-            lat = sat["lat"]
-            lon = sat["lon"]
-            sx, sy = self.geo_to_screen(lon, lat)
+        # 8. Bottom-Left GPS & Footprint Status Bar
+        leg_rect = QRectF(10, h - 30, min(480, w - 20), 22)
+        painter.setBrush(QBrush(QColor(15, 23, 42, 215)))
+        painter.setPen(QPen(QColor(51, 65, 85), 1))
+        painter.drawRoundedRect(leg_rect, 4, 4)
 
-            if sx < -50 or sx > w + 50 or sy < -50 or sy > h + 50:
-                continue
+        painter.setFont(QFont("Segoe UI", 8, QFont.Bold))
+        painter.setPen(QColor(248, 250, 252))
+        pos_txt = (
+            f"📍 {self.obs_lat:.4f}°, {self.obs_lon:.4f}° | Alt {int(self.obs_alt_m)} m | "
+            f"Zoom {self.zoom}/19 | Sats visibles : {len(self.visible_satellites)}"
+        )
+        painter.drawText(leg_rect, Qt.AlignCenter, pos_txt)
 
-            covers = sat.get("covers_observer", False)
+    def _draw_fused_compass_and_skydome(self, painter: QPainter, cx: float, cy: float, r_max: float):
+        # Ultra-light 7% tint so compass ring stands out without darkening the map
+        painter.setBrush(QBrush(QColor(15, 23, 42, 18)))
+        painter.setPen(QPen(QColor(15, 23, 42, 150), 3.5))
+        painter.drawEllipse(QPointF(cx, cy), r_max, r_max)
 
-            if covers:
-                sat_dot_col = QColor(16, 185, 129)
-                border_col = Qt.white
-                radius = 6.0
+        painter.setBrush(Qt.NoBrush)
+        painter.setPen(QPen(QColor(2, 132, 199), 1.8))
+        painter.drawEllipse(QPointF(cx, cy), r_max, r_max)
+
+        # 30° Elevation Ring
+        r_30 = r_max * (1.0 - 30.0 / 90.0)
+        painter.setPen(QPen(QColor(15, 23, 42, 140), 1.2, Qt.DashLine))
+        painter.drawEllipse(QPointF(cx, cy), r_30, r_30)
+
+        # 60° Main Rotor Blade Sweep Zone
+        r_60 = r_max * (1.0 - 60.0 / 90.0)
+        painter.setBrush(QBrush(QColor(245, 158, 11, 26)))
+        painter.setPen(QPen(QColor(217, 119, 6), 1.4, Qt.DotLine))
+        painter.drawEllipse(QPointF(cx, cy), r_60, r_60)
+
+        # Tail Boom Obstruction Sector (160°..200° relative to helicopter nose)
+        tail_center_az = (self.heading_deg + 180.0) % 360.0
+        span_deg = 40.0
+        start_angle = (90.0 - (tail_center_az + span_deg / 2.0)) * 16.0
+        painter.setBrush(QBrush(QColor(239, 68, 68, 38)))
+        painter.setPen(QPen(QColor(220, 38, 38, 120), 1, Qt.DashLine))
+        painter.drawPie(QRectF(cx - r_max, cy - r_max, r_max * 2, r_max * 2), int(start_angle), int(span_deg * 16))
+
+        # Compass Degree Ticks (every 10° / 30°)
+        for deg in range(0, 360, 10):
+            rad = math.radians(deg - 90)
+            is_major = (deg % 30 == 0)
+            inner_r = r_max - (9.0 if is_major else 4.5)
+            p1 = QPointF(cx + inner_r * math.cos(rad), cy + inner_r * math.sin(rad))
+            p2 = QPointF(cx + r_max * math.cos(rad), cy + r_max * math.sin(rad))
+            painter.setPen(QPen(QColor(15, 23, 42, 230 if is_major else 140), 2.0 if is_major else 1.0))
+            painter.drawLine(p1, p2)
+
+        # Cardinal Labels with dark contrast halo
+        self._draw_halo_text(painter, "N", cx, cy - r_max - 11, QColor(56, 189, 248), 9)
+        self._draw_halo_text(painter, "E", cx + r_max + 11, cy, QColor(255, 255, 255), 8)
+        self._draw_halo_text(painter, "S", cx, cy + r_max + 11, QColor(255, 255, 255), 8)
+        self._draw_halo_text(painter, "W", cx - r_max - 11, cy, QColor(255, 255, 255), 8)
+
+        # Heading Vector Line to Rim
+        hdg_rad = math.radians(self.heading_deg - 90)
+        painter.setPen(QPen(QColor(2, 132, 199), 2.0))
+        painter.drawLine(
+            QPointF(cx, cy),
+            QPointF(cx + r_max * math.cos(hdg_rad), cy + r_max * math.sin(hdg_rad))
+        )
+
+        # Plot Visible Satellites in Skyview Dome (Azimuth / Elevation)
+        primary_name = self.visible_satellites[0]["name"] if self.visible_satellites else ""
+        for sat in self.visible_satellites:
+            el = max(0.0, min(90.0, float(sat.get("elevation_deg", 0.0))))
+            az = float(sat.get("azimuth_deg", 0.0))
+            r_sat = r_max * (1.0 - el / 90.0)
+            rad_sat = math.radians(az - 90)
+            sx = cx + r_sat * math.cos(rad_sat)
+            sy = cy + r_sat * math.sin(rad_sat)
+
+            is_primary = (sat["name"] == primary_name)
+            is_masked = sat.get("is_masked", False)
+            in_rotor = sat.get("in_rotor_zone", el >= 60.0)
+
+            if is_masked:
+                sat_col = QColor(220, 38, 38)
+            elif in_rotor:
+                sat_col = QColor(217, 119, 6)
             else:
-                sat_dot_col = QColor(56, 189, 248) if self.is_dark_theme else QColor(2, 132, 199)
-                border_col = QColor(15, 23, 42) if not self.is_dark_theme else QColor(255, 255, 255)
-                radius = 4.0
+                sat_col = QColor(5, 150, 105)
 
-            painter.setBrush(QBrush(sat_dot_col))
-            painter.setPen(QPen(border_col, 1.2))
-            painter.drawEllipse(QPointF(sx, sy), radius, radius)
+            if is_primary:
+                painter.setPen(QPen(QColor(5, 150, 105), 2.4))
+                painter.drawLine(QPointF(cx, cy), QPointF(sx, sy))
 
-            # Label (always for covering sats or if zoomed in)
-            if covers or self.zoom <= 8:
-                painter.setPen(QColor(241, 245, 249) if self.is_dark_theme else QColor(15, 23, 42))
-                clean_name = sat["name"].replace("STARLINK-", "SL-")
-                painter.drawText(QPointF(sx + 7, sy + 3), clean_name)
+            dot_r = 6.5 if is_primary else 4.5
+            painter.setBrush(QBrush(sat_col))
+            painter.setPen(QPen(Qt.white, 1.5))
+            painter.drawEllipse(QPointF(sx, sy), dot_r, dot_r)
 
-        # 7. Line of Sight between Helicopter and Covering Satellites
-        ac_x, ac_y = self.geo_to_screen(self.obs_lon, self.obs_lat)
-        for sat in covering_sats:
-            sx, sy = self.geo_to_screen(sat["lon"], sat["lat"])
-            link_pen = QPen(QColor(16, 185, 129, 200), 1.5, Qt.DashLine)
-            painter.setPen(link_pen)
-            painter.drawLine(QPointF(ac_x, ac_y), QPointF(sx, sy))
+            if is_primary or len(self.visible_satellites) <= 10:
+                short_name = sat["name"].replace("STARLINK-", "SL-").replace("ONEWEB-", "OW-")
+                self._draw_halo_text(
+                    painter,
+                    f"{short_name} ({el:.0f}°)",
+                    sx + 8,
+                    sy,
+                    QColor(255, 255, 255),
+                    8 if is_primary else 7,
+                    align_left=True
+                )
 
-        # 8. Draw Helicopter / Observer Location
+    def _draw_helicopter_symbol(self, painter: QPainter, cx: float, cy: float):
+        # GPS Track vector when moving
+        if self.ground_speed_kmh > 3.0:
+            trk_rad = math.radians(self.gps_track_deg - 90)
+            painter.setPen(QPen(QColor(234, 88, 12), 2.2))
+            painter.drawLine(
+                QPointF(cx, cy),
+                QPointF(cx + 42.0 * math.cos(trk_rad), cy + 42.0 * math.sin(trk_rad))
+            )
+
         painter.save()
-        painter.translate(ac_x, ac_y)
-
-        # Outer range pulse
-        pulse_brush = QBrush(QColor(245, 158, 11, 40))
-        painter.setBrush(pulse_brush)
-        painter.setPen(QPen(QColor(245, 158, 11, 150), 1.5))
-        painter.drawEllipse(QPointF(0, 0), 14, 14)
-
-        # Rotate heading
+        painter.translate(cx, cy)
         painter.rotate(self.heading_deg)
 
-        # Aircraft symbol
-        helo_path = QPainterPath()
-        helo_path.moveTo(0, -9)
-        helo_path.lineTo(6, 6)
-        helo_path.lineTo(0, 3)
-        helo_path.lineTo(-6, 6)
-        helo_path.closeSubpath()
+        painter.setPen(QPen(QColor(15, 23, 42), 1.4, Qt.DashLine))
+        painter.setBrush(Qt.NoBrush)
+        painter.drawEllipse(QPointF(0, 0), 18, 18)
 
-        painter.setBrush(QBrush(QColor(245, 158, 11)))
-        painter.setPen(QPen(Qt.white, 1.2))
-        painter.drawPath(helo_path)
+        path = QPainterPath()
+        path.moveTo(0, -15)
+        path.lineTo(4.5, -6)
+        path.lineTo(3.5, 6)
+        path.lineTo(1.2, 18)
+        path.lineTo(4.0, 20)
+        path.lineTo(0, 22)
+        path.lineTo(-4.0, 20)
+        path.lineTo(-1.2, 18)
+        path.lineTo(-3.5, 6)
+        path.lineTo(-4.5, -6)
+        path.closeSubpath()
 
-        # Rotor blade line
-        painter.setPen(QPen(QColor(245, 158, 11), 2))
-        painter.drawLine(-11, -3, 11, -3)
+        painter.setBrush(QBrush(QColor(2, 132, 199)))
+        painter.setPen(QPen(Qt.white, 1.4))
+        painter.drawPath(path)
+
+        painter.setPen(QPen(QColor(15, 23, 42), 1.8))
+        painter.drawLine(-16, 0, 16, 0)
+        painter.drawLine(0, -16, 0, 16)
+
+        painter.setBrush(QBrush(QColor(250, 204, 21)))
+        painter.setPen(QPen(Qt.black, 1))
+        painter.drawEllipse(QPointF(0, -1), 2.5, 2.5)
 
         painter.restore()
 
-        # Coordinates label
+    def _draw_top_hud_overlay(self, painter: QPainter, w: float):
+        hud_rect = QRectF(10, 8, min(560, w - 20), 42)
+        painter.setBrush(QBrush(QColor(15, 23, 42, 220)))
+        painter.setPen(QPen(QColor(51, 65, 85), 1))
+        painter.drawRoundedRect(hud_rect, 6, 6)
+
+        painter.setFont(QFont("Segoe UI", 9, QFont.Bold))
+        painter.setPen(QColor(56, 189, 248))
+        gs_kts = self.ground_speed_kmh / 1.852
+        line1 = (
+            f"HDG {int(round(self.heading_deg)) % 360:03d}°   |   "
+            f"P {self.pitch_deg:+.1f}°  R {self.roll_deg:+.1f}°   |   "
+            f"GS {gs_kts:.0f} kt ({self.ground_speed_kmh:.0f} km/h)   |   "
+            f"Dérive {self.crab_angle_deg:.0f}°"
+        )
+        painter.drawText(QRectF(18, 11, hud_rect.width() - 16, 16), Qt.AlignLeft | Qt.AlignVCenter, line1)
+
+        p_sat = self.visible_satellites[0] if self.visible_satellites else None
         painter.setFont(QFont("Segoe UI", 8, QFont.Bold))
-        painter.setPen(QColor(245, 158, 11))
-        lat_str = f"{abs(self.obs_lat):.4f}°{'N' if self.obs_lat >= 0 else 'S'}"
-        lon_str = f"{abs(self.obs_lon):.4f}°{'E' if self.obs_lon >= 0 else 'W'}"
-        ac_label = t("map_aircraft_label", lat=lat_str, lon=lon_str)
-        painter.drawText(QPointF(ac_x + 16, ac_y + 4), ac_label)
+        if p_sat:
+            if p_sat.get("is_masked"):
+                painter.setPen(QColor(248, 113, 113))
+            elif p_sat.get("in_rotor_zone"):
+                painter.setPen(QColor(251, 191, 36))
+            else:
+                painter.setPen(QColor(52, 211, 153))
+            fspl = p_sat.get("fspl_db", 0.0)
+            doppler = p_sat.get("doppler_shift_hz", 0.0)
+            line2 = (
+                f"🛰️ {p_sat['name']} ({len(self.visible_satellites)} vis.) • "
+                f"El {p_sat['elevation_deg']:.0f}° Az {p_sat['azimuth_deg']:.0f}° • "
+                f"{p_sat['distance_km']:.0f} km • FSPL {fspl:.1f} dB • "
+                f"Doppler {doppler/1000.0:+.1f} kHz • {p_sat['mask_status']}"
+            )
+        else:
+            painter.setPen(QColor(148, 163, 184))
+            line2 = f"🛰️ {self.constellation_name} : Aucun satellite visible"
+        painter.drawText(QRectF(18, 28, hud_rect.width() - 16, 16), Qt.AlignLeft | Qt.AlignVCenter, line2)
 
-        # 9. Legend / Status Overlay (Bottom Left)
-        leg_rect = QRectF(10, h - 34, 430, 24)
-        leg_bg = QColor(15, 23, 42, 220) if self.is_dark_theme else QColor(255, 255, 255, 230)
-        leg_border = QColor(51, 65, 85) if self.is_dark_theme else QColor(203, 213, 225)
-        painter.setBrush(QBrush(leg_bg))
-        painter.setPen(QPen(leg_border, 1))
-        painter.drawRoundedRect(leg_rect, 4, 4)
+    @staticmethod
+    def _draw_halo_text(painter: QPainter, text: str, x: float, y: float,
+                        color: QColor, font_size: int = 8, align_left: bool = False):
+        font = QFont("Segoe UI", font_size, QFont.Bold)
+        painter.setFont(font)
+        fm = painter.fontMetrics()
+        tw = fm.horizontalAdvance(text)
+        th = fm.height()
 
-        painter.setFont(QFont("Segoe UI", 8))
-        painter.setPen(text_color)
-        radius_sample = f"{int(self.footprints[0]['footprint_radius_km'])} km" if self.footprints else "N/A"
-        leg_txt = t("map_legend_bar", radius=radius_sample, sats=len(covering_sats), zoom=self.zoom)
-        q_stats = self.tile_manager.get_queue_stats()
-        if q_stats["prefetch"] > 0 and not self.tile_manager.is_perf_test_active():
-            leg_txt += t("map_legend_prefetch", count=q_stats["prefetch"])
-        painter.drawText(leg_rect, Qt.AlignCenter, leg_txt)
+        rx = x if align_left else (x - tw / 2.0)
+        ry = y - th / 2.0
+        bg_rect = QRectF(rx - 3, ry - 1, tw + 6, th + 2)
+        painter.setBrush(QBrush(QColor(15, 23, 42, 185)))
+        painter.setPen(Qt.NoPen)
+        painter.drawRoundedRect(bg_rect, 3, 3)
+
+        painter.setPen(color)
+        painter.drawText(QRectF(rx, ry, tw, th), Qt.AlignCenter, text)
 
 
 class FootprintMapWidget(QWidget):
     """
-    Complete 2D Footprint Map Widget container with OpenStreetMap standard tiles (zoom 1-19),
-    on-screen Glass Cockpit controls, and automatic suspension during network benchmark tests.
+    Unified 2D Map + 360° Compass & Skyview Dome (HSI Overlay) container.
     """
+    tare_requested = Signal()
+
     def __init__(self, tile_manager: TileManager = None, parent=None):
         super().__init__(parent)
-        if tile_manager is None:
-            self.tile_manager = TileManager()
-        else:
-            self.tile_manager = tile_manager
+        self.tile_manager = tile_manager if tile_manager is not None else TileManager()
 
         self._cached_footprints: list[dict] = []
-        self._cached_c_name: str = "Iridium NEXT"
+        self._cached_c_name: str = "Starlink"
         self._cached_status_tag: str = ""
 
         layout = QVBoxLayout(self)
@@ -591,7 +668,7 @@ class FootprintMapWidget(QWidget):
         hud_layout.setContentsMargins(8, 2, 8, 2)
         hud_layout.setSpacing(6)
 
-        self.lbl_status = QLabel(t("map_status_computing", constellation="Iridium NEXT"))
+        self.lbl_status = QLabel(t("map_status_computing", constellation="Starlink"))
         self.lbl_status.setFont(QFont("Segoe UI", 9, QFont.Bold))
         self.lbl_status.setStyleSheet("color: #38bdf8;")
         hud_layout.addWidget(self.lbl_status)
@@ -614,6 +691,19 @@ class FootprintMapWidget(QWidget):
             }
         """
 
+        self.btn_tare = QPushButton("🎯 Tare 0°")
+        self.btn_tare.setStyleSheet(
+            "background-color: #0284c7; color: white; border: 1px solid #38bdf8; "
+            "border-radius: 4px; padding: 3px 8px; font-weight: bold; font-size: 11px;"
+        )
+        self.btn_tare.clicked.connect(self.tare_requested.emit)
+        hud_layout.addWidget(self.btn_tare)
+
+        self.btn_toggle_sky = QPushButton("🧭 Skyview: ON")
+        self.btn_toggle_sky.setStyleSheet(btn_style)
+        self.btn_toggle_sky.clicked.connect(self._on_toggle_sky_clicked)
+        hud_layout.addWidget(self.btn_toggle_sky)
+
         self.btn_center = QPushButton(t("map_btn_center"))
         self.btn_center.setStyleSheet(btn_style)
         self.btn_center.clicked.connect(self._on_center_clicked)
@@ -629,13 +719,12 @@ class FootprintMapWidget(QWidget):
         self.btn_toggle_fp.clicked.connect(self._on_toggle_fp_clicked)
         hud_layout.addWidget(self.btn_toggle_fp)
 
-        self.btn_night = QPushButton(t("map_btn_night_on"))
+        self.btn_night = QPushButton(t("map_btn_night_off"))
         self.btn_night.setStyleSheet(btn_style)
         self.btn_night.clicked.connect(self._on_night_clicked)
         hud_layout.addWidget(self.btn_night)
 
-        # Zoom Readout & Buttons
-        self.lbl_zoom = QLabel(t("map_zoom_label", z=5))
+        self.lbl_zoom = QLabel(t("map_zoom_label", z=10))
         self.lbl_zoom.setStyleSheet("color: #94a3b8; font-weight: bold; padding: 0 4px;")
         hud_layout.addWidget(self.lbl_zoom)
 
@@ -653,7 +742,6 @@ class FootprintMapWidget(QWidget):
 
         layout.addWidget(self.hud_bar)
 
-        # Main Map Canvas
         self.canvas = FootprintMapCanvas(self.tile_manager, self)
         self.canvas.zoom_changed.connect(self._on_zoom_changed)
         layout.addWidget(self.canvas, stretch=1)
@@ -661,39 +749,17 @@ class FootprintMapWidget(QWidget):
         register_language_listener(lambda _: self.retranslate_ui())
 
     def retranslate_ui(self):
-        """Retranslates all UI strings dynamically when language changes."""
         self.btn_center.setText(t("map_btn_center"))
         self.btn_world.setText(t("map_btn_world"))
         self.btn_toggle_fp.setText(
             t("map_btn_footprints_on") if self.canvas.show_footprints else t("map_btn_footprints_off")
         )
-        if self.canvas.is_dark_theme:
-            self.btn_night.setText(
-                t("map_btn_night_on") if self.canvas.night_filter else t("map_btn_night_off")
-            )
-        else:
-            self.btn_night.setText(t("map_btn_day"))
-
+        self.btn_toggle_sky.setText("🧭 Skyview: ON" if self.canvas.show_sky_dome else "🧭 Skyview: OFF")
+        self.btn_night.setText(t("map_btn_night_on") if self.canvas.night_filter else t("map_btn_night_off"))
         self.lbl_zoom.setText(t("map_zoom_label", z=self.canvas.zoom))
-
-        if self._cached_footprints:
-            radius = int(self._cached_footprints[0]["footprint_radius_km"])
-            self.lbl_status.setText(
-                t("map_status_title",
-                  constellation=self._cached_c_name,
-                  count=len(self._cached_footprints),
-                  radius=radius,
-                  status=self._cached_status_tag)
-            )
-        else:
-            self.lbl_status.setText(
-                t("map_status_computing", constellation=self._cached_c_name or self.canvas.constellation_name)
-            )
-
         self.canvas.update()
 
     def set_perf_test_checker(self, checker):
-        """Connects the benchmark active check function to automatically pause downloads."""
         self.tile_manager.set_perf_test_checker(checker)
 
     def set_theme(self, is_dark: bool):
@@ -701,35 +767,39 @@ class FootprintMapWidget(QWidget):
         if is_dark:
             self.hud_bar.setStyleSheet("background: #0f172a; border-bottom: 1px solid #334155; padding: 4px;")
             self.lbl_status.setStyleSheet("color: #38bdf8;")
-            self.btn_night.setText(t("map_btn_night_on") if self.canvas.night_filter else t("map_btn_night_off"))
         else:
             self.hud_bar.setStyleSheet("background: #f1f5f9; border-bottom: 1px solid #cbd5e1; padding: 4px;")
             self.lbl_status.setStyleSheet("color: #0284c7;")
-            self.btn_night.setText(t("map_btn_day"))
 
-    def update_data(self, footprints: list[dict], obs_lat: float, obs_lon: float, obs_alt_m: float,
-                    heading_deg: float, constellation_name: str = ""):
-        self.canvas.update_data(footprints, obs_lat, obs_lon, obs_alt_m, heading_deg, constellation_name)
+    def update_data(self,
+                    footprints: list[dict],
+                    obs_lat: float,
+                    obs_lon: float,
+                    obs_alt_m: float,
+                    heading_deg: float,
+                    constellation_name: str = "",
+                    visible_satellites: list[dict] = None,
+                    pitch_deg: float = 0.0,
+                    roll_deg: float = 0.0,
+                    ground_speed_kmh: float = 0.0,
+                    gps_track_deg: float = 0.0,
+                    crab_angle_deg: float = 0.0):
+        self.canvas.update_data(
+            footprints, obs_lat, obs_lon, obs_alt_m, heading_deg, constellation_name,
+            visible_satellites=visible_satellites,
+            pitch_deg=pitch_deg,
+            roll_deg=roll_deg,
+            ground_speed_kmh=ground_speed_kmh,
+            gps_track_deg=gps_track_deg,
+            crab_angle_deg=crab_angle_deg
+        )
 
-        # Update HUD label
         c_name = constellation_name or self.canvas.constellation_name
         self._cached_footprints = footprints
         self._cached_c_name = c_name
 
         covering_count = sum(1 for f in footprints if f.get("covers_observer"))
-        perf_pause = self.tile_manager.is_perf_test_active()
-        q_stats = self.tile_manager.get_queue_stats()
-        prefetch_tag = t("map_tag_prefetch", count=q_stats["prefetch"]) if q_stats["prefetch"] > 0 and not perf_pause else ""
-
-        if perf_pause:
-            status_tag = t("map_status_perf_paused")
-        else:
-            status_tag = (
-                t("map_status_covered", count=covering_count) + prefetch_tag
-                if covering_count > 0 else
-                t("map_status_no_coverage") + prefetch_tag
-            )
-
+        status_tag = t("map_status_covered", count=covering_count) if covering_count > 0 else t("map_status_no_coverage")
         self._cached_status_tag = status_tag
 
         if footprints:
@@ -746,6 +816,10 @@ class FootprintMapWidget(QWidget):
 
     def _on_zoom_changed(self, z: int):
         self.lbl_zoom.setText(t("map_zoom_label", z=z))
+
+    def _on_toggle_sky_clicked(self):
+        state = self.canvas.toggle_sky_dome()
+        self.btn_toggle_sky.setText("🧭 Skyview: ON" if state else "🧭 Skyview: OFF")
 
     def _on_night_clicked(self):
         state = self.canvas.toggle_night_filter()

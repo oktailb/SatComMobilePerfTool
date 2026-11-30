@@ -29,6 +29,19 @@ class _CockpitHomeScreenState extends State<CockpitHomeScreen> {
   List<SatelliteFootprint> _footprints = [];
   final List<double> _kbpsHistory = [];
 
+  // Rolling 15s (~30 samples at 2 Hz) and Total Session Averages for Flight Test Engineer
+  final List<double> _rollingKbps = [];
+  final List<double> _rollingRtt = [];
+  final List<double> _rollingJitter = [];
+  final List<double> _rollingLoss = [];
+  double _sumSessionKbps = 0.0;
+  int _cntSessionKbps = 0;
+  double _sumSessionRtt = 0.0;
+  double _sumSessionJitter = 0.0;
+  int _cntSessionRtt = 0;
+  double _sumSessionLoss = 0.0;
+  int _cntSessionLoss = 0;
+
   // Configuration State
   String _selectedConstellation = 'Starlink';
   ServerEndpointPreset _selectedServerPreset = ServerEndpointPreset.presets.first;
@@ -40,6 +53,7 @@ class _CockpitHomeScreenState extends State<CockpitHomeScreen> {
   // does not have to guess between UDP/TCP or UP/DOWN.
   bool _autoCycleFourModes = true;
   TestPhaseMode _selectedMode = TestPhaseMode.udpDownload;
+  bool _isStoppingOrExporting = false;
 
   bool? _serverOnline;
 
@@ -114,6 +128,34 @@ class _CockpitHomeScreenState extends State<CockpitHomeScreen> {
         _kbpsHistory.add(m.throughputKbps);
         if (_kbpsHistory.length > 60) {
           _kbpsHistory.removeAt(0);
+        }
+
+        // Update 15s sliding window (~30 ticks at 0.5s interval) and session totals
+        const int window15s = 30;
+        if (_netService.isRunning && m.mode != TestPhaseMode.idle) {
+          _rollingKbps.add(m.throughputKbps);
+          if (_rollingKbps.length > window15s) _rollingKbps.removeAt(0);
+          _sumSessionKbps += m.throughputKbps;
+          _cntSessionKbps++;
+        }
+
+        if (m.rttMs >= 0) {
+          _rollingRtt.add(m.rttMs);
+          if (_rollingRtt.length > window15s) _rollingRtt.removeAt(0);
+          _rollingJitter.add(m.jitterMs);
+          if (_rollingJitter.length > window15s) _rollingJitter.removeAt(0);
+          if (_netService.isRunning) {
+            _sumSessionRtt += m.rttMs;
+            _sumSessionJitter += m.jitterMs;
+            _cntSessionRtt++;
+          }
+        }
+
+        if (_netService.isRunning) {
+          _rollingLoss.add(m.packetLossPct);
+          if (_rollingLoss.length > window15s) _rollingLoss.removeAt(0);
+          _sumSessionLoss += m.packetLossPct;
+          _cntSessionLoss++;
         }
       });
     });
@@ -202,11 +244,27 @@ class _CockpitHomeScreenState extends State<CockpitHomeScreen> {
 
   /// Single unified START / STOP action:
   /// - START: launches either the transparent AUTO 4-Mode cycle (3s slices in continuous loop)
-  ///   or the specific chosen mode, AND records all 78 raw telemetry columns at 1 Hz.
-  /// - STOP: stops the network stream, exports & compresses CSV+JSON into `.tar.gz`.
+  ///   or the specific chosen mode, AND records all 78 raw telemetry columns at 1 Hz (Top 8 satellites).
+  /// - STOP: immediately locks against double-tap, snapshots & compresses CSV+JSON into `.tar.gz`.
   Future<void> _onToggleStartStop() async {
+    if (_isStoppingOrExporting) {
+      return;
+    }
+
     if (_netService.isRunning) {
+      setState(() => _isStoppingOrExporting = true);
       _netService.stopTest();
+      final tarGzPath = await _recorderService.stopAndExportCompressed();
+      if (mounted) {
+        setState(() => _isStoppingOrExporting = false);
+        if (tarGzPath != null) {
+          final fileName = tarGzPath.split('/').last;
+          final kb = (_recorderService.lastCompressedBytes / 1024.0).toStringAsFixed(1);
+          _showToast('✅ Archive prête : $fileName ($kb Ko)', durationMs: 3200);
+        } else {
+          _showToast('⏹ Test arrêté');
+        }
+      }
       return;
     }
 
@@ -216,6 +274,20 @@ class _CockpitHomeScreenState extends State<CockpitHomeScreen> {
     );
 
     final modeTag = _autoCycleFourModes ? 'AUTO_4MODES' : _selectedMode.code;
+    // Reset session & sliding averages for the new test point
+    setState(() {
+      _rollingKbps.clear();
+      _rollingRtt.clear();
+      _rollingJitter.clear();
+      _rollingLoss.clear();
+      _sumSessionKbps = 0.0;
+      _cntSessionKbps = 0;
+      _sumSessionRtt = 0.0;
+      _sumSessionJitter = 0.0;
+      _cntSessionRtt = 0;
+      _sumSessionLoss = 0.0;
+      _cntSessionLoss = 0;
+    });
     _recorderService.startSession(
       tag: 'Vol_${_selectedConstellation}_$modeTag',
     );
@@ -234,17 +306,16 @@ class _CockpitHomeScreenState extends State<CockpitHomeScreen> {
       );
     }
 
-    if (_recorderService.isRecording) {
+    if (_recorderService.isRecording && !_isStoppingOrExporting) {
+      if (mounted) setState(() => _isStoppingOrExporting = true);
       final tarGzPath = await _recorderService.stopAndExportCompressed();
       if (mounted) {
+        setState(() => _isStoppingOrExporting = false);
         if (tarGzPath != null) {
           final fileName = tarGzPath.split('/').last;
           final kb = (_recorderService.lastCompressedBytes / 1024.0).toStringAsFixed(1);
-          _showToast('✅ Archive sauvée : $fileName ($kb Ko)', durationMs: 3200);
-        } else {
-          _showToast('⏹ Test arrêté');
+          _showToast('✅ Archive prête : $fileName ($kb Ko)', durationMs: 3200);
         }
-        setState(() {});
       }
     }
   }
@@ -354,6 +425,12 @@ class _CockpitHomeScreenState extends State<CockpitHomeScreen> {
           // Always-visible Export / Share (.tar.gz) button on the right
           InkWell(
             onTap: () async {
+              if (_netService.isRunning) {
+                _showToast('⏳ Arrêt du test et compression .tar.gz en cours...');
+                await _onToggleStartStop();
+              } else if (_isStoppingOrExporting || _recorderService.isExporting) {
+                _showToast('⏳ Finalisation de l\'archive .tar.gz...');
+              }
               final ok = await _recorderService.shareLastSessionFiles();
               if (!ok && mounted) {
                 _showToast('Aucune session terminée à partager. Lancez START puis STOP d\'abord.');
@@ -394,125 +471,233 @@ class _CockpitHomeScreenState extends State<CockpitHomeScreen> {
     );
   }
 
+  static double _avgList(List<double> list) {
+    if (list.isEmpty) return 0.0;
+    double s = 0.0;
+    for (final v in list) {
+      s += v;
+    }
+    return s / list.length;
+  }
+
   Widget _buildMetricsStrip() {
     final kbps = _netMetric.throughputKbps;
     final rtt = _netMetric.rttMs;
     final jitter = _netMetric.jitterMs;
     final loss = _netMetric.packetLossPct;
 
+    final avg15sKbps = _avgList(_rollingKbps);
+    final avgTotKbps = _cntSessionKbps > 0 ? (_sumSessionKbps / _cntSessionKbps) : 0.0;
+
+    final avg15sRtt = _avgList(_rollingRtt);
+    final avgTotRtt = _cntSessionRtt > 0 ? (_sumSessionRtt / _cntSessionRtt) : avg15sRtt;
+    final avg15sJit = _avgList(_rollingJitter);
+    final avgTotJit = _cntSessionRtt > 0 ? (_sumSessionJitter / _cntSessionRtt) : avg15sJit;
+
+    final avg15sLoss = _avgList(_rollingLoss);
+    final avgTotLoss = _cntSessionLoss > 0 ? (_sumSessionLoss / _cntSessionLoss) : 0.0;
+
     return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
       decoration: BoxDecoration(
         color: const Color(0xFF0F172A),
         borderRadius: BorderRadius.circular(8),
         border: Border.all(color: const Color(0xFF1E293B)),
       ),
-      child: Row(
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
         children: [
-          Expanded(
-            flex: 4,
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  'DÉBIT (${_netMetric.testType})',
-                  style: const TextStyle(
-                    color: Color(0xFF94A3B8),
-                    fontSize: 9.5,
-                    fontWeight: FontWeight.bold,
-                  ),
-                ),
-                const SizedBox(height: 1),
-                Row(
-                  crossAxisAlignment: CrossAxisAlignment.baseline,
-                  textBaseline: TextBaseline.alphabetic,
+          // Row 1: Immediate Real-Time Measurements
+          Row(
+            children: [
+              Expanded(
+                flex: 4,
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     Text(
-                      _formatKbpsValue(kbps),
+                      'DÉBIT (${_netMetric.testType})',
                       style: const TextStyle(
-                        color: Color(0xFF38BDF8),
-                        fontSize: 19,
+                        color: Color(0xFF94A3B8),
+                        fontSize: 9.5,
                         fontWeight: FontWeight.bold,
                       ),
                     ),
-                    const SizedBox(width: 4),
+                    const SizedBox(height: 1),
+                    Row(
+                      crossAxisAlignment: CrossAxisAlignment.baseline,
+                      textBaseline: TextBaseline.alphabetic,
+                      children: [
+                        Text(
+                          _formatKbpsValue(kbps),
+                          style: const TextStyle(
+                            color: Color(0xFF38BDF8),
+                            fontSize: 18,
+                            fontWeight: FontWeight.bold,
+                          ),
+                        ),
+                        const SizedBox(width: 4),
+                        const Text(
+                          'Kbps',
+                          style: TextStyle(
+                            color: Color(0xFF94A3B8),
+                            fontSize: 10.5,
+                            fontWeight: FontWeight.bold,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ],
+                ),
+              ),
+              Expanded(
+                flex: 3,
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
                     const Text(
-                      'Kbps',
+                      'RTT / GIGUE',
                       style: TextStyle(
                         color: Color(0xFF94A3B8),
-                        fontSize: 11,
+                        fontSize: 9.5,
                         fontWeight: FontWeight.bold,
+                      ),
+                    ),
+                    const SizedBox(height: 1),
+                    Text(
+                      rtt >= 0 ? '${rtt.toStringAsFixed(0)} ms' : 'Timeout',
+                      style: TextStyle(
+                        color: rtt >= 0 ? const Color(0xFF34D399) : const Color(0xFFF87171),
+                        fontSize: 14.5,
+                        fontWeight: FontWeight.bold,
+                      ),
+                    ),
+                    Text(
+                      'Jit: ${jitter.toStringAsFixed(1)} ms',
+                      style: const TextStyle(color: Color(0xFF64748B), fontSize: 9.0),
+                    ),
+                  ],
+                ),
+              ),
+              Expanded(
+                flex: 3,
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    const Text(
+                      'PERTES / RETR',
+                      style: TextStyle(
+                        color: Color(0xFF94A3B8),
+                        fontSize: 9.5,
+                        fontWeight: FontWeight.bold,
+                      ),
+                    ),
+                    const SizedBox(height: 1),
+                    Text(
+                      '${loss.toStringAsFixed(1)} %',
+                      style: TextStyle(
+                        color: loss > 2.0 ? const Color(0xFFF87171) : const Color(0xFFE2E8F0),
+                        fontSize: 14.5,
+                        fontWeight: FontWeight.bold,
+                      ),
+                    ),
+                    Text(
+                      'Retr: ${_netMetric.retransmissions}',
+                      style: const TextStyle(color: Color(0xFF64748B), fontSize: 9.0),
+                    ),
+                  ],
+                ),
+              ),
+              SizedBox(
+                width: 62,
+                height: 32,
+                child: CustomPaint(
+                  painter: _SparklinePainter(_kbpsHistory),
+                ),
+              ),
+            ],
+          ),
+          const Padding(
+            padding: EdgeInsets.symmetric(vertical: 4),
+            child: Divider(height: 1, thickness: 1, color: Color(0xFF1E293B)),
+          ),
+          // Row 2: FTE Averages Line (Sliding 15s Average for maneuvers + Total Session Average for test cards)
+          Row(
+            children: [
+              Expanded(
+                flex: 4,
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      'Moy 15s : ${_formatKbpsValue(avg15sKbps)} Kbps',
+                      style: const TextStyle(
+                        color: Color(0xFF7DD3FC),
+                        fontSize: 10.5,
+                        fontWeight: FontWeight.bold,
+                      ),
+                    ),
+                    Text(
+                      'Moy Tot : ${_formatKbpsValue(avgTotKbps)} Kbps',
+                      style: const TextStyle(
+                        color: Color(0xFF94A3B8),
+                        fontSize: 10.0,
+                        fontWeight: FontWeight.w600,
                       ),
                     ),
                   ],
                 ),
-              ],
-            ),
-          ),
-          Expanded(
-            flex: 3,
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                const Text(
-                  'RTT / GIGUE',
-                  style: TextStyle(
-                    color: Color(0xFF94A3B8),
-                    fontSize: 9.5,
-                    fontWeight: FontWeight.bold,
-                  ),
+              ),
+              Expanded(
+                flex: 3,
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      'Moy 15s : ${avg15sRtt.toStringAsFixed(0)} ms (${avg15sJit.toStringAsFixed(1)})',
+                      style: const TextStyle(
+                        color: Color(0xFF6EE7B7),
+                        fontSize: 10.5,
+                        fontWeight: FontWeight.bold,
+                      ),
+                    ),
+                    Text(
+                      'Moy Tot : ${avgTotRtt.toStringAsFixed(0)} ms (${avgTotJit.toStringAsFixed(1)})',
+                      style: const TextStyle(
+                        color: Color(0xFF94A3B8),
+                        fontSize: 10.0,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ],
                 ),
-                const SizedBox(height: 1),
-                Text(
-                  rtt >= 0 ? '${rtt.toStringAsFixed(0)} ms' : 'Timeout',
-                  style: TextStyle(
-                    color: rtt >= 0 ? const Color(0xFF34D399) : const Color(0xFFF87171),
-                    fontSize: 15,
-                    fontWeight: FontWeight.bold,
-                  ),
+              ),
+              Expanded(
+                flex: 3,
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      'Moy 15s : ${avg15sLoss.toStringAsFixed(1)} %',
+                      style: const TextStyle(
+                        color: Color(0xFFE2E8F0),
+                        fontSize: 10.5,
+                        fontWeight: FontWeight.bold,
+                      ),
+                    ),
+                    Text(
+                      'Moy Tot : ${avgTotLoss.toStringAsFixed(1)} %',
+                      style: const TextStyle(
+                        color: Color(0xFF94A3B8),
+                        fontSize: 10.0,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ],
                 ),
-                Text(
-                  'Jit: ${jitter.toStringAsFixed(1)} ms',
-                  style: const TextStyle(color: Color(0xFF64748B), fontSize: 9.5),
-                ),
-              ],
-            ),
-          ),
-          Expanded(
-            flex: 3,
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                const Text(
-                  'PERTES / RETR',
-                  style: TextStyle(
-                    color: Color(0xFF94A3B8),
-                    fontSize: 9.5,
-                    fontWeight: FontWeight.bold,
-                  ),
-                ),
-                const SizedBox(height: 1),
-                Text(
-                  '${loss.toStringAsFixed(1)} %',
-                  style: TextStyle(
-                    color: loss > 2.0 ? const Color(0xFFF87171) : const Color(0xFFE2E8F0),
-                    fontSize: 15,
-                    fontWeight: FontWeight.bold,
-                  ),
-                ),
-                Text(
-                  'Retr: ${_netMetric.retransmissions}',
-                  style: const TextStyle(color: Color(0xFF64748B), fontSize: 9.5),
-                ),
-              ],
-            ),
-          ),
-          SizedBox(
-            width: 65,
-            height: 34,
-            child: CustomPaint(
-              painter: _SparklinePainter(_kbpsHistory),
-            ),
+              ),
+              const SizedBox(width: 62),
+            ],
           ),
         ],
       ),
@@ -808,22 +993,30 @@ class _CockpitHomeScreenState extends State<CockpitHomeScreen> {
             width: double.infinity,
             child: ElevatedButton.icon(
               style: ElevatedButton.styleFrom(
-                backgroundColor:
-                    isRunning ? const Color(0xFFDC2626) : const Color(0xFF059669),
+                backgroundColor: _isStoppingOrExporting
+                    ? const Color(0xFFD97706)
+                    : (isRunning ? const Color(0xFFDC2626) : const Color(0xFF059669)),
                 foregroundColor: Colors.white,
                 padding: const EdgeInsets.symmetric(vertical: 12),
                 shape: RoundedRectangleBorder(
                   borderRadius: BorderRadius.circular(8),
                 ),
               ),
-              onPressed: _onToggleStartStop,
-              icon: Icon(isRunning ? Icons.stop_circle : Icons.play_circle_fill, size: 20),
+              onPressed: _isStoppingOrExporting ? null : _onToggleStartStop,
+              icon: Icon(
+                _isStoppingOrExporting
+                    ? Icons.hourglass_top
+                    : (isRunning ? Icons.stop_circle : Icons.play_circle_fill),
+                size: 20,
+              ),
               label: Text(
-                isRunning
-                    ? 'STOP (● REC ${_recorderService.sampleCount}s • ${_netMetric.testType})'
-                    : (_autoCycleFourModes
-                        ? 'START (AUTO 4 MODES EN BOUCLE + REC BRUT)'
-                        : 'START (${_selectedMode.code.replaceAll("_", " ")} CONTINU + REC BRUT)'),
+                _isStoppingOrExporting
+                    ? 'COMPRESSION .tar.gz EN COURS...'
+                    : (isRunning
+                        ? 'STOP (● REC ${_recorderService.sampleCount}s • ${_netMetric.testType})'
+                        : (_autoCycleFourModes
+                            ? 'START (AUTO 4 MODES EN BOUCLE + REC BRUT)'
+                            : 'START (${_selectedMode.code.replaceAll("_", " ")} CONTINU + REC BRUT)')),
                 style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 12.5),
               ),
             ),
