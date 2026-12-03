@@ -33,6 +33,62 @@ jobs:
           channel: 'stable'
           cache: true
 
+      - name: Cache Gradle dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-${{ runner.os }}-${{ hashFiles('mobile_app/android/gradle/wrapper/gradle-wrapper.properties', 'mobile_app/android/settings.gradle.kts', 'mobile_app/pubspec.lock') }}
+          restore-keys: |
+            gradle-${{ runner.os }}-
+
+      - name: Configure Gradle Google Maven Central Mirror (prevent HTTP 429)
+        run: |
+          mkdir -p ~/.gradle/init.d
+          cat <<'EOF' > ~/.gradle/init.d/maven-mirror.gradle
+          def mirrorUrl = "https://maven-central.storage-download.googleapis.com/maven2/"
+
+          def rewriteOnly = { repos ->
+              repos.all { repo ->
+                  if (repo instanceof MavenArtifactRepository) {
+                      def u = repo.url?.toString() ?: ""
+                      if (u.startsWith("https://repo.maven.apache.org/maven2") || u.startsWith("https://repo1.maven.org/maven2")) {
+                          repo.url = URI.create(mirrorUrl)
+                      }
+                  }
+              }
+          }
+
+          def prependAndRewrite = { repos, boolean ensurePluginPortal ->
+              boolean wasEmpty = repos.isEmpty()
+              def mirror = repos.maven {
+                  name = "GoogleMavenCentralMirror"
+                  url = URI.create(mirrorUrl)
+              }
+              repos.remove(mirror)
+              repos.addFirst(mirror)
+              if (ensurePluginPortal && wasEmpty) {
+                  repos.gradlePluginPortal()
+              }
+              rewriteOnly(repos)
+          }
+
+          gradle.settingsEvaluated { settings ->
+              prependAndRewrite(settings.pluginManagement.repositories, true)
+              if (!settings.dependencyResolutionManagement.repositories.isEmpty()) {
+                  prependAndRewrite(settings.dependencyResolutionManagement.repositories, false)
+              } else {
+                  rewriteOnly(settings.dependencyResolutionManagement.repositories)
+              }
+          }
+
+          gradle.beforeProject { proj ->
+              prependAndRewrite(proj.buildscript.repositories, false)
+              rewriteOnly(proj.repositories)
+          }
+          EOF
+
       - name: Install dependencies & test
         working-directory: mobile_app
         run: |
@@ -42,7 +98,16 @@ jobs:
 
       - name: Build Release APK
         working-directory: mobile_app
-        run: flutter build apk --release
+        run: |
+          for attempt in 1 2 3; do
+            echo "Building Release APK (attempt $attempt/3)..."
+            if flutter build apk --release; then
+              exit 0
+            fi
+            echo "Build attempt $attempt failed, waiting 15s before retry..."
+            sleep 15
+          done
+          exit 1
 
       - name: Prepare Android Release Asset
         run: |
