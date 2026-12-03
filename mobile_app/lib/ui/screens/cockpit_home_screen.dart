@@ -355,6 +355,18 @@ class _CockpitHomeScreenState extends State<CockpitHomeScreen> {
                   footprints: _footprints,
                   constellation: _selectedConstellation,
                   isBenchmarkRunning: isRunning,
+                  mountOrientation: _sensorsService.mountOrientation,
+                  onToggleMountOrientation: () {
+                    setState(() {
+                      _sensorsService.toggleMountOrientation();
+                    });
+                    final mode = _sensorsService.mountOrientation;
+                    _showToast(
+                      mode == PhoneMountOrientation.upright
+                          ? '📱 Mode DEBOUT (écran face au pilote, dos vers le nez)'
+                          : '📱 Mode À PLAT (écran vers le ciel, haut vers le nez)',
+                    );
+                  },
                   onCalibrateTare: () {
                     _sensorsService.calibratePitchRollTare();
                     _showToast('🎯 Tare 0° appliquée (compensation support cabine)');

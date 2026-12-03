@@ -1,5 +1,6 @@
 import 'dart:math' as math;
 import 'package:flutter/material.dart';
+import 'package:satcom_mobile_perf/data/services/flight_sensors_service.dart';
 import 'package:satcom_mobile_perf/data/services/sgp4_orbital_service.dart';
 import 'package:satcom_mobile_perf/domain/models/attitude_state.dart';
 
@@ -11,6 +12,8 @@ class FusedCompassMapWidget extends StatefulWidget {
   final List<SatelliteFootprint> footprints;
   final String constellation;
   final bool isBenchmarkRunning;
+  final PhoneMountOrientation mountOrientation;
+  final VoidCallback onToggleMountOrientation;
   final VoidCallback onCalibrateTare;
   final VoidCallback onResetTare;
 
@@ -21,6 +24,8 @@ class FusedCompassMapWidget extends StatefulWidget {
     required this.footprints,
     required this.constellation,
     required this.isBenchmarkRunning,
+    required this.mountOrientation,
+    required this.onToggleMountOrientation,
     required this.onCalibrateTare,
     required this.onResetTare,
   });
@@ -210,13 +215,47 @@ class _FusedCompassMapWidgetState extends State<FusedCompassMapWidget> {
                     ),
                   ),
                 ),
-                const SizedBox(width: 6),
+                const SizedBox(width: 5),
+                // Mount Orientation Toggle Button (Debout vs À plat)
+                GestureDetector(
+                  onTap: widget.onToggleMountOrientation,
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 7),
+                    decoration: BoxDecoration(
+                      color: const Color(0xE60F172A),
+                      borderRadius: BorderRadius.circular(6),
+                      border: Border.all(color: const Color(0xFFFBBF24)),
+                    ),
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Icon(
+                          widget.mountOrientation == PhoneMountOrientation.upright
+                              ? Icons.stay_current_portrait
+                              : Icons.screen_rotation_alt,
+                          color: const Color(0xFFFBBF24),
+                          size: 15,
+                        ),
+                        const SizedBox(height: 1),
+                        Text(
+                          widget.mountOrientation.label,
+                          style: const TextStyle(
+                            color: Color(0xFFF8FAFC),
+                            fontSize: 9.0,
+                            fontWeight: FontWeight.bold,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 5),
                 // Tare 0° Button (1-tap mounting angle calibration)
                 GestureDetector(
                   onTap: widget.onCalibrateTare,
                   onLongPress: widget.onResetTare,
                   child: Container(
-                    padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 7),
+                    padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 7),
                     decoration: BoxDecoration(
                       color: const Color(0xE60F172A),
                       borderRadius: BorderRadius.circular(6),
@@ -225,13 +264,13 @@ class _FusedCompassMapWidgetState extends State<FusedCompassMapWidget> {
                     child: const Column(
                       mainAxisSize: MainAxisSize.min,
                       children: [
-                        Icon(Icons.center_focus_strong, color: Color(0xFF38BDF8), size: 16),
+                        Icon(Icons.center_focus_strong, color: Color(0xFF38BDF8), size: 15),
                         SizedBox(height: 1),
                         Text(
                           'Tare 0°',
                           style: TextStyle(
                             color: Color(0xFFF8FAFC),
-                            fontSize: 9.5,
+                            fontSize: 9.0,
                             fontWeight: FontWeight.bold,
                           ),
                         ),

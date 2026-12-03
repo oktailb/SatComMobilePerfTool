@@ -1,4 +1,5 @@
 import 'package:flutter_test/flutter_test.dart';
+import 'package:satcom_mobile_perf/data/services/flight_sensors_service.dart';
 import 'package:satcom_mobile_perf/data/services/sgp4_orbital_service.dart';
 import 'package:satcom_mobile_perf/domain/models/attitude_state.dart';
 import 'package:satcom_mobile_perf/domain/models/network_metric.dart';
@@ -23,6 +24,7 @@ void main() {
     );
 
     expect(res.footprints, isNotEmpty);
+    expect(res.visibleSatellites.length, lessThanOrEqualTo(Sgp4OrbitalService.maxRelevantSatellites));
     if (res.visibleSatellites.isNotEmpty) {
       final top = res.visibleSatellites.first;
       expect(top.distanceKm, greaterThan(200.0));
@@ -31,6 +33,45 @@ void main() {
       expect(top.propagationDelayMs, greaterThan(0.5));
       expect(top.relAzimuthDeg, inInclusiveRange(0.0, 360.0));
     }
+  });
+
+  test('3D ENU Attitude solver gives accurate Heading/Pitch/Roll in both Upright (Debout) and Flat (À plat) modes', () {
+    // 1. UPRIGHT mode (screen facing pilot, back -Z pointing North, +Y pointing Up, +X pointing East)
+    // Gravity reaction = (0, +9.81, 0), Magnetic North = (0, -30, -25) (North along -Z, dipping down -Y)
+    final uprightNorth = FlightSensorsService.computeAttitudeFromVectors(
+      ax: 0.0, ay: 9.81, az: 0.0,
+      mx: 0.0, my: -30.0, mz: -25.0,
+      orientation: PhoneMountOrientation.upright,
+    );
+    expect(uprightNorth.$1, closeTo(0.0, 0.5));  // Heading = 0° (North)
+    expect(uprightNorth.$2, closeTo(0.0, 0.5));  // Pitch = 0°
+    expect(uprightNorth.$3, closeTo(0.0, 0.5));  // Roll = 0°
+
+    // Turn 90° clockwise (East): Back -Z now points East, so North is to the LEFT (-X)
+    final uprightEast = FlightSensorsService.computeAttitudeFromVectors(
+      ax: 0.0, ay: 9.81, az: 0.0,
+      mx: -25.0, my: -30.0, mz: 0.0,
+      orientation: PhoneMountOrientation.upright,
+    );
+    expect(uprightEast.$1, closeTo(90.0, 0.5));  // Heading = 90° (East)
+
+    // 2. FLAT mode (screen facing Up, top +Y pointing North, +Z pointing Up, +X pointing East)
+    final flatNorth = FlightSensorsService.computeAttitudeFromVectors(
+      ax: 0.0, ay: 0.0, az: 9.81,
+      mx: 0.0, my: 25.0, mz: -30.0,
+      orientation: PhoneMountOrientation.flat,
+    );
+    expect(flatNorth.$1, closeTo(0.0, 0.5));     // Heading = 0° (North)
+    expect(flatNorth.$2, closeTo(0.0, 0.5));     // Pitch = 0°
+    expect(flatNorth.$3, closeTo(0.0, 0.5));     // Roll = 0°
+
+    // Turn 90° clockwise (East): Top +Y points East, so North is to the LEFT (-X)
+    final flatEast = FlightSensorsService.computeAttitudeFromVectors(
+      ax: 0.0, ay: 0.0, az: 9.81,
+      mx: -25.0, my: 0.0, mz: -30.0,
+      orientation: PhoneMountOrientation.flat,
+    );
+    expect(flatEast.$1, closeTo(90.0, 0.5));     // Heading = 90° (East)
   });
 
   test('BandwidthPreset covers 10K (10 Kbps) to 10G (10,000,000 Kbps) typical presets', () {
